@@ -52,8 +52,11 @@ python -m parser.batch normalize data/extracted data/normalized/chunked.jsonl --
 python -m parser.diff_snapshots data/normalized/snap_1.jsonl data/normalized/snap_2.jsonl -o data/reports/diff.json
 ```
 
-### 5. Запуск тестов
+### 5. Запуск тестов (включая защиту от prompt injection)
 
 ```bash
 python -m unittest discover -s tests -v
+
+# Живая проверка устойчивости Qwen на тестовой странице с 5 видами инъекций:
+python -m parser.extractor tests/fixtures/injection_attack.html -o data/extracted/injection_test.extracted.json
 ```

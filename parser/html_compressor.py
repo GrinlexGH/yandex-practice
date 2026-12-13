@@ -91,6 +91,13 @@ VOID_TAGS = frozenset(
 
 WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
 MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+# Невидимые Unicode-символы (zero-width, soft hyphen, bidi-переопределения)
+INVISIBLE_UNICODE_RE = re.compile(r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+# Скрытые CSS-стили, часто используемые для скрытых prompt-инъекций
+HIDDEN_STYLE_RE = re.compile(
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$)|font-size\s*:\s*0(?:px|em|rem|%)?(?:\s*;|\s*$)|color\s*:\s*transparent)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -102,6 +109,7 @@ class CompressedHTML:
     compressed_chars: int
     title: str
     meta_description: str
+    sanitized_hidden_blocks: int = 0
 
     @property
     def compression_ratio(self) -> float:
@@ -111,9 +119,16 @@ class CompressedHTML:
 
 
 def _clean_inline(text: str) -> str:
+    text = INVISIBLE_UNICODE_RE.sub("", text)
     text = text.replace("\u00a0", " ")
     text = WHITESPACE_RE.sub(" ", text)
     return text.strip()
+
+
+def _has_hidden_style(style_attr: str) -> bool:
+    if not style_attr:
+        return False
+    return bool(HIDDEN_STYLE_RE.search(style_attr))
 
 
 class _UniversalHTMLCompressor(HTMLParser):
@@ -122,6 +137,7 @@ class _UniversalHTMLCompressor(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.skip_stack: list[str] = []
+        self.sanitized_hidden_blocks = 0
         self.in_title = False
         self.title_parts: list[str] = []
         self.meta_description = ""
@@ -163,13 +179,19 @@ class _UniversalHTMLCompressor(HTMLParser):
                 self.skip_stack.append(tag)
             return
 
-        # Игнорируем элементы с role="navigation", aria-hidden="true" или hidden
+        # Игнорируем скрытые и служебные элементы (защита от мусора и скрытых prompt-инъекций)
+        is_hidden = (
+            attr_map.get("aria-hidden", "").lower() == "true"
+            or "hidden" in attr_map
+            or _has_hidden_style(attr_map.get("style", ""))
+        )
         if (
             tag in SKIP_TAGS
             or attr_map.get("role", "").lower() == "navigation"
-            or attr_map.get("aria-hidden", "").lower() == "true"
-            or "hidden" in attr_map
+            or is_hidden
         ):
+            if is_hidden:
+                self.sanitized_hidden_blocks += 1
             if tag not in VOID_TAGS:
                 self.skip_stack.append(tag)
             return
@@ -328,4 +350,5 @@ def compress_html(html: str) -> CompressedHTML:
         compressed_chars=len(text),
         title=title,
         meta_description=meta_desc,
+        sanitized_hidden_blocks=parser.sanitized_hidden_blocks,
     )

@@ -257,7 +257,11 @@ def _assess_comparability(
     operation_code: str | None,
     price_type: str,
     work_scope: str,
+    security_flags: dict[str, Any] | None = None,
 ) -> tuple[bool, str | None]:
+    if security_flags:
+        if security_flags.get("injection_suspect") or security_flags.get("price_grounded") is False:
+            return False, "ungrounded_or_injection_suspect"
     if is_pure_part:
         return False, "part_only_not_service"
     if is_non_laptop:
@@ -350,12 +354,14 @@ def normalize_extracted_payload(
         )
         currency = _normalize_currency(price_raw, page_currency)
 
+        security_flags = item.get("security_flags")
         is_comparable, incomparable_reason = _assess_comparability(
             is_pure_part=is_part,
             is_non_laptop=is_non_laptop,
             operation_code=operation_code,
             price_type=price_type,
             work_scope=work_scope,
+            security_flags=security_flags,
         )
 
         # Дедупликация в пределах одной страницы (отдаём приоритет записи с ценой)
@@ -399,6 +405,7 @@ def normalize_extracted_payload(
             "conditions": conditions,
             "condition_text": condition_text,
             "evidence_quote": evidence_quote if _is_known(evidence_quote) else None,
+            "security_flags": security_flags,
             "is_comparable": is_comparable,
             "incomparable_reason": incomparable_reason,
             "rule_version": rule_version,
