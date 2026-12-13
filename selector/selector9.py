@@ -1,4 +1,4 @@
-"""Selecter 9.0 — независимая классификация групп через logprobs, Ollama/Qwen.
+"""Selector 9.0 — независимая классификация групп через logprobs, Ollama/Qwen.
 Самостоятельный скрипт. Требуется lxml (pip install lxml).
 """
 import argparse
@@ -608,7 +608,7 @@ def finish(document, rows, groups, report, source, output, report_path, threshol
 
 def validate_replay(report, source_hash, groups):
     if report.get('version') != '9.0' or report.get('status') != 'complete':
-        raise ValueError('Нужен завершённый отчёт Selecter 9.0')
+        raise ValueError('Нужен завершённый отчёт Selector 9.0')
     if report.get('source_sha256') != source_hash:
         raise ValueError('Исходный HTML отличается от файла, использованного при классификации')
     # Сравниваем и текст, и границы, и защиту, а не только ID.
@@ -650,7 +650,7 @@ def main():
                 parser.error('При --reapply параметры классификации берутся из отчёта; укажи только HTML, отчёт и порог')
             previous = json.loads(args.reapply.read_text(encoding='utf-8'))
             if previous.get('version') != '9.0' or previous.get('status') != 'complete':
-                raise ValueError('Нужен завершённый отчёт Selecter 9.0')
+                raise ValueError('Нужен завершённый отчёт Selector 9.0')
             settings = previous['settings']
             args.model = previous['model']
             args.batch_size = settings['batch_size']
