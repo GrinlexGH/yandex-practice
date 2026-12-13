@@ -1,0 +1,331 @@
+"""Универсальный HTML-компрессор перед отправкой в локальную LLM.
+
+Не привязан к классам или структуре конкретного сайта: удаляет техническую
+разметку, атрибуты, формы, навигацию и дублирующиеся строки, сохраняя
+заголовки, таблицы (в Markdown-подобном виде), списки и текстовые примечания.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from html.parser import HTMLParser
+import re
+
+SKIP_TAGS = frozenset(
+    {
+        "script",
+        "style",
+        "noscript",
+        "svg",
+        "canvas",
+        "form",
+        "input",
+        "select",
+        "textarea",
+        "button",
+        "iframe",
+        "nav",
+        "footer",
+        "template",
+        "picture",
+        "source",
+        "audio",
+        "video",
+    }
+)
+
+HEADING_PREFIX = {
+    "h1": "# ",
+    "h2": "## ",
+    "h3": "### ",
+    "h4": "#### ",
+    "h5": "##### ",
+    "h6": "###### ",
+}
+
+BLOCK_TAGS = frozenset(
+    {
+        "p",
+        "div",
+        "section",
+        "article",
+        "main",
+        "header",
+        "aside",
+        "ul",
+        "ol",
+        "li",
+        "dl",
+        "dt",
+        "dd",
+        "blockquote",
+        "br",
+        "hr",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+    }
+)
+
+VOID_TAGS = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
+
+WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
+MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+
+
+@dataclass(frozen=True)
+class CompressedHTML:
+    """Результат сжатия HTML-страницы."""
+
+    text: str
+    raw_chars: int
+    compressed_chars: int
+    title: str
+    meta_description: str
+
+    @property
+    def compression_ratio(self) -> float:
+        if self.compressed_chars == 0:
+            return 0.0
+        return round(self.raw_chars / self.compressed_chars, 2)
+
+
+def _clean_inline(text: str) -> str:
+    text = text.replace("\u00a0", " ")
+    text = WHITESPACE_RE.sub(" ", text)
+    return text.strip()
+
+
+class _UniversalHTMLCompressor(HTMLParser):
+    """Потоковый парсер HTML без внешних зависимостей."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.skip_stack: list[str] = []
+        self.in_title = False
+        self.title_parts: list[str] = []
+        self.meta_description = ""
+
+        self.lines: list[str] = []
+        self.current_buf: list[str] = []
+
+        self.in_table = False
+        self.in_row = False
+        self.in_cell = False
+        self.current_row_cells: list[str] = []
+        self.current_cell_buf: list[str] = []
+
+        self.active_heading: str | None = None
+        self.in_li = False
+
+    def _flush_buffer(self, prefix: str = "") -> None:
+        text = _clean_inline(" ".join(self.current_buf))
+        self.current_buf.clear()
+        if text:
+            self.lines.append(f"{prefix}{text}")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if tag == "meta":
+            name = attr_map.get("name", "").lower()
+            if name == "description" and not self.meta_description:
+                self.meta_description = _clean_inline(attr_map.get("content", ""))
+            return
+
+        if tag == "title":
+            self.in_title = True
+            return
+
+        if self.skip_stack:
+            if tag not in VOID_TAGS:
+                self.skip_stack.append(tag)
+            return
+
+        # Игнорируем элементы с role="navigation", aria-hidden="true" или hidden
+        if (
+            tag in SKIP_TAGS
+            or attr_map.get("role", "").lower() == "navigation"
+            or attr_map.get("aria-hidden", "").lower() == "true"
+            or "hidden" in attr_map
+        ):
+            if tag not in VOID_TAGS:
+                self.skip_stack.append(tag)
+            return
+
+        if tag == "table":
+            self._flush_buffer()
+            self.in_table = True
+            self.lines.append("")
+            return
+
+        if self.in_table:
+            if tag == "tr":
+                self.in_row = True
+                self.current_row_cells = []
+                return
+            if tag in ("th", "td"):
+                self.in_cell = True
+                self.current_cell_buf = []
+                return
+            if tag == "br" and self.in_cell:
+                self.current_cell_buf.append(" ")
+                return
+
+        if tag in HEADING_PREFIX:
+            self._flush_buffer()
+            self.active_heading = HEADING_PREFIX[tag]
+            return
+
+        if tag == "li":
+            self._flush_buffer()
+            self.in_li = True
+            return
+
+        if tag in BLOCK_TAGS:
+            self._flush_buffer()
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+
+        if tag == "title":
+            self.in_title = False
+            return
+
+        if self.skip_stack:
+            if tag in self.skip_stack:
+                while self.skip_stack:
+                    popped = self.skip_stack.pop()
+                    if popped == tag:
+                        break
+            return
+
+        if tag == "table" and self.in_table:
+            self.in_table = False
+            self.in_row = False
+            self.in_cell = False
+            self.lines.append("")
+            return
+
+        if self.in_table:
+            if tag in ("th", "td") and self.in_cell:
+                cell_text = _clean_inline(" ".join(self.current_cell_buf))
+                self.current_cell_buf.clear()
+                self.current_row_cells.append(cell_text)
+                self.in_cell = False
+                return
+            if tag == "tr" and self.in_row:
+                self.in_row = False
+                non_empty = [c for c in self.current_row_cells if c]
+                if non_empty:
+                    self.lines.append("| " + " | ".join(self.current_row_cells) + " |")
+                self.current_row_cells = []
+                return
+
+        if tag in HEADING_PREFIX and self.active_heading is not None:
+            self._flush_buffer(prefix=self.active_heading)
+            self.active_heading = None
+            return
+
+        if tag == "li" and self.in_li:
+            self._flush_buffer(prefix="- ")
+            self.in_li = False
+            return
+
+        if tag in BLOCK_TAGS:
+            self._flush_buffer()
+
+    def handle_data(self, data: str) -> None:
+        if self.in_title:
+            self.title_parts.append(data)
+            return
+
+        if self.skip_stack:
+            return
+
+        if not data or not data.strip():
+            return
+
+        if self.in_cell:
+            self.current_cell_buf.append(data)
+        else:
+            self.current_buf.append(data)
+
+
+def _deduplicate_lines(lines: list[str]) -> list[str]:
+    """Удаляет подряд идущие дубли и повторяющиеся короткие элементы слайдеров."""
+    result: list[str] = []
+    seen_short_counts: dict[str, int] = {}
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            if result and result[-1] != "":
+                result.append("")
+            continue
+
+        # Подряд идущие одинаковые строки (кроме таблиц с одинаковыми ценами)
+        if result and result[-1] == stripped and not stripped.startswith("|"):
+            continue
+
+        # Повторы одинаковых слайдов/баннеров вроде "- Бесплатная диагностика"
+        if stripped.startswith("- ") and len(stripped) <= 60:
+            seen_short_counts[stripped] = seen_short_counts.get(stripped, 0) + 1
+            if seen_short_counts[stripped] > 2:
+                continue
+
+        result.append(stripped)
+
+    return result
+
+
+def compress_html(html: str) -> CompressedHTML:
+    """Сжимает произвольный HTML в компактное структурированное представление."""
+    parser = _UniversalHTMLCompressor()
+    parser.feed(html)
+    parser.close()
+    parser._flush_buffer()
+
+    title = _clean_inline(" ".join(parser.title_parts))
+    meta_desc = parser.meta_description
+
+    header_lines: list[str] = []
+    if title:
+        header_lines.append(f"TITLE: {title}")
+    if meta_desc:
+        header_lines.append(f"META_DESCRIPTION: {meta_desc}")
+    if header_lines:
+        header_lines.append("")
+
+    body_lines = _deduplicate_lines(parser.lines)
+    text = "\n".join(header_lines + body_lines).strip()
+    text = MULTI_NEWLINE_RE.sub("\n\n", text)
+
+    return CompressedHTML(
+        text=text,
+        raw_chars=len(html),
+        compressed_chars=len(text),
+        title=title,
+        meta_description=meta_desc,
+    )
