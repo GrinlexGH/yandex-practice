@@ -1,4 +1,4 @@
-\restrict sckneOyV6y1uu4UQnRPTbV1weYolWSPOlDRJ3GhxNq9UfPAkntCmrvPWvqtH8BV
+\restrict N8Lr9iH3y5Ff1ry5EVMIf9g9UHGZD4XS5qWMvoJp8bNrvqgW3nePfh9p330EA5e
 
 -- Dumped from database version 18.4 (Debian 18.4-1.pgdg13+1)
 -- Dumped by pg_dump version 18.6
@@ -18,6 +18,45 @@ SET row_security = off;
 SET default_tablespace = '';
 
 SET default_table_access_method = heap;
+
+--
+-- Name: extracted_pages; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.extracted_pages (
+    id bigint NOT NULL,
+    raw_page_id bigint NOT NULL,
+    source_id bigint NOT NULL,
+    snapshot_id bigint,
+    parser_version text DEFAULT '1.0'::text NOT NULL,
+    schema_version text DEFAULT '1.0'::text NOT NULL,
+    llm_model text,
+    content_hash text,
+    page_currency text DEFAULT 'RUB'::text NOT NULL,
+    page_conditions jsonb DEFAULT '{}'::jsonb NOT NULL,
+    items jsonb DEFAULT '[]'::jsonb NOT NULL,
+    extracted_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: extracted_pages_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.extracted_pages_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: extracted_pages_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.extracted_pages_id_seq OWNED BY public.extracted_pages.id;
+
 
 --
 -- Name: offers; Type: TABLE; Schema: public; Owner: -
@@ -41,6 +80,9 @@ CREATE TABLE public.offers (
     rule_version text DEFAULT 'v1'::text NOT NULL,
     llm_model text,
     parsed_at timestamp with time zone DEFAULT now() NOT NULL,
+    snapshot_id bigint,
+    extracted_page_id bigint,
+    evidence_quote text,
     CONSTRAINT chk_offers_price_bounds CHECK (((price_max IS NULL) OR ((price_min IS NOT NULL) AND (price_max >= price_min)))),
     CONSTRAINT offers_price_max_check CHECK (((price_max IS NULL) OR (price_max >= (0)::numeric))),
     CONSTRAINT offers_price_min_check CHECK (((price_min IS NULL) OR (price_min >= (0)::numeric))),
@@ -114,7 +156,12 @@ CREATE TABLE public.raw_pages (
     content_hash text,
     raw_html text,
     raw_text text,
-    fetched_at timestamp with time zone DEFAULT now() NOT NULL
+    fetched_at timestamp with time zone DEFAULT now() NOT NULL,
+    snapshot_id bigint,
+    selected_html text,
+    selector_version text,
+    selector_meta jsonb,
+    selected_at timestamp with time zone
 );
 
 
@@ -158,7 +205,8 @@ CREATE TABLE public.scrape_errors (
     http_status integer,
     error_message text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT scrape_errors_stage_check CHECK ((stage = ANY (ARRAY['fetch'::text, 'extract'::text, 'llm_parse'::text, 'save'::text])))
+    snapshot_id bigint,
+    CONSTRAINT scrape_errors_stage_check CHECK ((stage = ANY (ARRAY['fetch'::text, 'select'::text, 'extract'::text, 'llm_parse'::text, 'normalize'::text, 'save'::text])))
 );
 
 
@@ -179,6 +227,40 @@ CREATE SEQUENCE public.scrape_errors_id_seq
 --
 
 ALTER SEQUENCE public.scrape_errors_id_seq OWNED BY public.scrape_errors.id;
+
+
+--
+-- Name: snapshots; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.snapshots (
+    id bigint NOT NULL,
+    name text NOT NULL,
+    description text,
+    status text DEFAULT 'running'::text NOT NULL,
+    started_at timestamp with time zone DEFAULT now() NOT NULL,
+    finished_at timestamp with time zone,
+    CONSTRAINT snapshots_status_check CHECK ((status = ANY (ARRAY['running'::text, 'completed'::text, 'failed'::text])))
+);
+
+
+--
+-- Name: snapshots_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.snapshots_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: snapshots_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.snapshots_id_seq OWNED BY public.snapshots.id;
 
 
 --
@@ -221,6 +303,13 @@ ALTER SEQUENCE public.sources_id_seq OWNED BY public.sources.id;
 
 
 --
+-- Name: extracted_pages id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.extracted_pages ALTER COLUMN id SET DEFAULT nextval('public.extracted_pages_id_seq'::regclass);
+
+
+--
 -- Name: offers id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -249,10 +338,25 @@ ALTER TABLE ONLY public.scrape_errors ALTER COLUMN id SET DEFAULT nextval('publi
 
 
 --
+-- Name: snapshots id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.snapshots ALTER COLUMN id SET DEFAULT nextval('public.snapshots_id_seq'::regclass);
+
+
+--
 -- Name: sources id; Type: DEFAULT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.sources ALTER COLUMN id SET DEFAULT nextval('public.sources_id_seq'::regclass);
+
+
+--
+-- Name: extracted_pages extracted_pages_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.extracted_pages
+    ADD CONSTRAINT extracted_pages_pkey PRIMARY KEY (id);
 
 
 --
@@ -304,6 +408,22 @@ ALTER TABLE ONLY public.scrape_errors
 
 
 --
+-- Name: snapshots snapshots_name_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.snapshots
+    ADD CONSTRAINT snapshots_name_key UNIQUE (name);
+
+
+--
+-- Name: snapshots snapshots_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.snapshots
+    ADD CONSTRAINT snapshots_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: sources sources_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -317,6 +437,42 @@ ALTER TABLE ONLY public.sources
 
 ALTER TABLE ONLY public.sources
     ADD CONSTRAINT sources_url_key UNIQUE (url);
+
+
+--
+-- Name: extracted_pages uq_extracted_pages_dedup; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.extracted_pages
+    ADD CONSTRAINT uq_extracted_pages_dedup UNIQUE NULLS NOT DISTINCT (raw_page_id, parser_version, llm_model);
+
+
+--
+-- Name: idx_extracted_pages_raw_page; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_extracted_pages_raw_page ON public.extracted_pages USING btree (raw_page_id);
+
+
+--
+-- Name: idx_extracted_pages_snapshot; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_extracted_pages_snapshot ON public.extracted_pages USING btree (snapshot_id);
+
+
+--
+-- Name: idx_extracted_pages_source; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_extracted_pages_source ON public.extracted_pages USING btree (source_id);
+
+
+--
+-- Name: idx_offers_extracted_page; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_offers_extracted_page ON public.offers USING btree (extracted_page_id);
 
 
 --
@@ -334,6 +490,13 @@ CREATE INDEX idx_offers_rule_version ON public.offers USING btree (rule_version)
 
 
 --
+-- Name: idx_offers_snapshot_rule; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_offers_snapshot_rule ON public.offers USING btree (snapshot_id, rule_version);
+
+
+--
 -- Name: idx_offers_source_parsed; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -341,10 +504,24 @@ CREATE INDEX idx_offers_source_parsed ON public.offers USING btree (source_id, p
 
 
 --
+-- Name: idx_raw_pages_snapshot; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_raw_pages_snapshot ON public.raw_pages USING btree (snapshot_id);
+
+
+--
 -- Name: idx_raw_pages_source_fetched; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_raw_pages_source_fetched ON public.raw_pages USING btree (source_id, fetched_at DESC);
+
+
+--
+-- Name: idx_scrape_errors_snapshot; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_scrape_errors_snapshot ON public.scrape_errors USING btree (snapshot_id);
 
 
 --
@@ -369,6 +546,45 @@ CREATE INDEX idx_sources_company_group ON public.sources USING btree (company_gr
 
 
 --
+-- Name: uq_raw_pages_snapshot_source; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_raw_pages_snapshot_source ON public.raw_pages USING btree (snapshot_id, source_id) WHERE (snapshot_id IS NOT NULL);
+
+
+--
+-- Name: extracted_pages extracted_pages_raw_page_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.extracted_pages
+    ADD CONSTRAINT extracted_pages_raw_page_id_fkey FOREIGN KEY (raw_page_id) REFERENCES public.raw_pages(id) ON DELETE CASCADE;
+
+
+--
+-- Name: extracted_pages extracted_pages_snapshot_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.extracted_pages
+    ADD CONSTRAINT extracted_pages_snapshot_id_fkey FOREIGN KEY (snapshot_id) REFERENCES public.snapshots(id) ON DELETE SET NULL;
+
+
+--
+-- Name: extracted_pages extracted_pages_source_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.extracted_pages
+    ADD CONSTRAINT extracted_pages_source_id_fkey FOREIGN KEY (source_id) REFERENCES public.sources(id) ON DELETE CASCADE;
+
+
+--
+-- Name: offers offers_extracted_page_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.offers
+    ADD CONSTRAINT offers_extracted_page_id_fkey FOREIGN KEY (extracted_page_id) REFERENCES public.extracted_pages(id) ON DELETE SET NULL;
+
+
+--
 -- Name: offers offers_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -385,6 +601,14 @@ ALTER TABLE ONLY public.offers
 
 
 --
+-- Name: offers offers_snapshot_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.offers
+    ADD CONSTRAINT offers_snapshot_id_fkey FOREIGN KEY (snapshot_id) REFERENCES public.snapshots(id) ON DELETE SET NULL;
+
+
+--
 -- Name: offers offers_source_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -393,11 +617,27 @@ ALTER TABLE ONLY public.offers
 
 
 --
+-- Name: raw_pages raw_pages_snapshot_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.raw_pages
+    ADD CONSTRAINT raw_pages_snapshot_id_fkey FOREIGN KEY (snapshot_id) REFERENCES public.snapshots(id) ON DELETE SET NULL;
+
+
+--
 -- Name: raw_pages raw_pages_source_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.raw_pages
     ADD CONSTRAINT raw_pages_source_id_fkey FOREIGN KEY (source_id) REFERENCES public.sources(id) ON DELETE CASCADE;
+
+
+--
+-- Name: scrape_errors scrape_errors_snapshot_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.scrape_errors
+    ADD CONSTRAINT scrape_errors_snapshot_id_fkey FOREIGN KEY (snapshot_id) REFERENCES public.snapshots(id) ON DELETE SET NULL;
 
 
 --
@@ -412,7 +652,7 @@ ALTER TABLE ONLY public.scrape_errors
 -- PostgreSQL database dump complete
 --
 
-\unrestrict sckneOyV6y1uu4UQnRPTbV1weYolWSPOlDRJ3GhxNq9UfPAkntCmrvPWvqtH8BV
+\unrestrict N8Lr9iH3y5Ff1ry5EVMIf9g9UHGZD4XS5qWMvoJp8bNrvqgW3nePfh9p330EA5e
 
 
 --
@@ -421,4 +661,5 @@ ALTER TABLE ONLY public.scrape_errors
 
 INSERT INTO public.schema_migrations (version) VALUES
     ('20261207101850'),
-    ('20261207101919');
+    ('20261207101919'),
+    ('20261214140000');
