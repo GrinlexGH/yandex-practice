@@ -5,7 +5,7 @@ import unittest
 
 from parser.html_compressor import compress_html
 
-CITES_DIR = Path(__file__).resolve().parent.parent / "cites"
+CITES_DIR = Path(__file__).resolve().parents[2] / "cites"
 
 
 class TestHTMLCompressor(unittest.TestCase):

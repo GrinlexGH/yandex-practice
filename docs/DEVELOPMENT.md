@@ -92,8 +92,8 @@ uv run python -m parser.diff_snapshots data/normalized/snap_1.jsonl data/normali
 ### 5. Запуск тестов (включая защиту от prompt injection)
 
 ```bash
-uv run python -m unittest discover -s tests -v
+uv run python -m unittest discover -s tests/parser -v
 
 # Живая проверка устойчивости Qwen на тестовой странице с 5 видами инъекций:
-uv run python -m parser.extractor tests/fixtures/injection_attack.html -o data/extracted/injection_test.extracted.json
+uv run python -m parser.extractor tests/parser/fixtures/injection_attack.html -o data/extracted/injection_test.extracted.json
 ```
