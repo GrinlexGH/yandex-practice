@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
-from pathlib import Path
 import re
 import sys
 import time
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -240,13 +240,13 @@ def request_ollama(
         for line in response:
             chunk = json.loads(line)
             if not isinstance(chunk, dict):
-                raise ValueError("Ожидался JSON-объект в потоке Ollama.")
+                raise TypeError("Ожидался JSON-объект в потоке Ollama.")
             if "error" in chunk:
                 _raise_ollama_error(f"Ошибка в потоке Ollama: {chunk['error']}")
 
             text = chunk.get("response", "")
             if not isinstance(text, str):
-                raise ValueError("Поле response в потоке Ollama должно быть строкой.")
+                raise TypeError("Поле response в потоке Ollama должно быть строкой.")
 
             if text:
                 if not chunks and verbose:
@@ -327,10 +327,14 @@ def deduplicate_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not existing_has and new_has:
             by_service[service_key] = item
         # Если обе записи с разными реальными ценами (например, разные тарифы) — сохраняем обе
-        elif existing_has and new_has and exact_key != f"{service_key}||{(existing.get('price_raw') or '').strip().casefold()}":
-            if exact_key not in by_service:
-                by_service[exact_key] = item
-                order.append(exact_key)
+        elif (
+            existing_has
+            and new_has
+            and exact_key != f"{service_key}||{(existing.get('price_raw') or '').strip().casefold()}"
+            and exact_key not in by_service
+        ):
+            by_service[exact_key] = item
+            order.append(exact_key)
 
     return [by_service[k] for k in order]
 
@@ -463,7 +467,7 @@ def extract_from_html(
         "schema_version": EXTRACTION_SCHEMA_VERSION,
         "parser_version": PARSER_VERSION,
         "llm_model": model,
-        "extracted_at": datetime.now(timezone.utc).isoformat(),
+        "extracted_at": datetime.now(UTC).isoformat(),
         "source_file": source_file,
         "source_url": source_url,
         "source_meta": source_meta or {},
@@ -502,7 +506,7 @@ def append_scrape_error(
         "stage": stage,
         "http_status": http_status,
         "error_message": error_message,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
     }
     with log_path.open("a", encoding="utf-8") as log:
         log.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -575,7 +579,7 @@ def main() -> None:
             error_log, stage="llm_parse", url=source_ref, error_message=f"Ollama URLError: {error.reason}"
         )
         cli.exit(1, f"Не удалось подключиться к Ollama: {error.reason}\n")
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, TypeError, KeyError) as error:
         append_scrape_error(
             error_log, stage="extract", url=source_ref, error_message=str(error)
         )

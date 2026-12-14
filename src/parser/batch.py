@@ -11,12 +11,12 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
 import json
-from pathlib import Path
 import sys
 import time
 import tracemalloc
+from collections import Counter, defaultdict
+from pathlib import Path
 from typing import Any
 from urllib.error import URLError
 
@@ -31,7 +31,11 @@ from parser.extractor import (
     compute_content_hash,
     extract_from_html,
 )
-from parser.normalizer import DEFAULT_RULES_PATH, load_rules, normalize_extracted_payload
+from parser.normalizer import (
+    DEFAULT_RULES_PATH,
+    load_rules,
+    normalize_extracted_payload,
+)
 from parser.schemas import PARSER_VERSION
 
 
@@ -165,7 +169,7 @@ def run_batch_extract(
                 error_message=str(error),
             )
             failed += 1
-        except (OSError, ValueError, KeyError) as error:
+        except (OSError, ValueError, TypeError, KeyError) as error:
             append_scrape_error(
                 error_log,
                 stage="extract",
