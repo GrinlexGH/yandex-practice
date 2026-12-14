@@ -7,9 +7,16 @@
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from pathlib import Path
 import re
+import sys
+from typing import Any
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 SKIP_TAGS = frozenset(
     {
@@ -100,6 +107,15 @@ HIDDEN_STYLE_RE = re.compile(
 )
 
 
+# Универсальные маркеры границ карточек/секций (только для вставки разделителя '---')
+CARD_CONTAINER_TAGS = frozenset({"article", "section"})
+CARD_HINT_RE = re.compile(
+    r"(?:^|[\s_-])(?:card-?item|service[s]?[-_]?item|price[-_]?item|offer[-_]?item|product[-_]?item|tariff[-_]?item|quest)(?:$|[\s_-])",
+    re.IGNORECASE,
+)
+SCHEMA_CARD_RE = re.compile(r"(?:Offer|Service|Product|Question)$", re.IGNORECASE)
+
+
 @dataclass(frozen=True)
 class CompressedHTML:
     """Результат сжатия HTML-страницы."""
@@ -154,6 +170,10 @@ class _UniversalHTMLCompressor(HTMLParser):
         self.active_heading: str | None = None
         self.in_li = False
 
+        # Отслеживание границ карточек/секций: (tag, nesting_depth, start_line_count, has_block_child)
+        self.dom_depth = 0
+        self.card_stack: list[list[Any]] = []
+
     def _flush_buffer(self, prefix: str = "") -> None:
         text = _clean_inline(" ".join(self.current_buf))
         self.current_buf.clear()
@@ -196,11 +216,34 @@ class _UniversalHTMLCompressor(HTMLParser):
                 self.skip_stack.append(tag)
             return
 
+        if tag not in VOID_TAGS:
+            self.dom_depth += 1
+
         if tag == "table":
             self._flush_buffer()
             self.in_table = True
             self.lines.append("")
             return
+
+        if not self.in_table:
+            if tag in BLOCK_TAGS and self.card_stack:
+                self.card_stack[-1][3] = True
+
+            is_semantic_card = (
+                tag in CARD_CONTAINER_TAGS
+                or bool(SCHEMA_CARD_RE.search(attr_map.get("itemtype", "")))
+                or (
+                    tag in ("div", "li")
+                    and (
+                        bool(CARD_HINT_RE.search(attr_map.get("class", "")))
+                        or bool(CARD_HINT_RE.search(attr_map.get("data-name", "")))
+                    )
+                )
+            )
+            if is_semantic_card or tag == "a":
+                if tag != "a":
+                    self._flush_buffer()
+                self.card_stack.append([tag, self.dom_depth, len(self.lines), is_semantic_card])
 
         if self.in_table:
             if tag == "tr":
@@ -228,6 +271,22 @@ class _UniversalHTMLCompressor(HTMLParser):
         if tag in BLOCK_TAGS:
             self._flush_buffer()
 
+    def _close_card_if_matching(self, tag: str) -> None:
+        if tag in VOID_TAGS:
+            return
+        if self.card_stack and self.card_stack[-1][0] == tag and self.card_stack[-1][1] == self.dom_depth:
+            _, _, start_lines, is_block_card = self.card_stack.pop()
+            if is_block_card:
+                self._flush_buffer()
+                emitted = len(self.lines) - start_lines
+                # Вставляем разделитель только если внутри карточки было >= 2 строк контента
+                if emitted >= 2:
+                    if start_lines > 0 and self.lines[start_lines - 1] != "---":
+                        self.lines.insert(start_lines, "---")
+                    self.lines.append("---")
+        if self.dom_depth > 0:
+            self.dom_depth -= 1
+
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
 
@@ -248,35 +307,28 @@ class _UniversalHTMLCompressor(HTMLParser):
             self.in_row = False
             self.in_cell = False
             self.lines.append("")
-            return
-
-        if self.in_table:
+        elif self.in_table:
             if tag in ("th", "td") and self.in_cell:
                 cell_text = _clean_inline(" ".join(self.current_cell_buf))
                 self.current_cell_buf.clear()
                 self.current_row_cells.append(cell_text)
                 self.in_cell = False
-                return
-            if tag == "tr" and self.in_row:
+            elif tag == "tr" and self.in_row:
                 self.in_row = False
                 non_empty = [c for c in self.current_row_cells if c]
                 if non_empty:
                     self.lines.append("| " + " | ".join(self.current_row_cells) + " |")
                 self.current_row_cells = []
-                return
-
-        if tag in HEADING_PREFIX and self.active_heading is not None:
+        elif tag in HEADING_PREFIX and self.active_heading is not None:
             self._flush_buffer(prefix=self.active_heading)
             self.active_heading = None
-            return
-
-        if tag == "li" and self.in_li:
+        elif tag == "li" and self.in_li:
             self._flush_buffer(prefix="- ")
             self.in_li = False
-            return
-
-        if tag in BLOCK_TAGS:
+        elif tag in BLOCK_TAGS:
             self._flush_buffer()
+
+        self._close_card_if_matching(tag)
 
     def handle_data(self, data: str) -> None:
         if self.in_title:
@@ -296,15 +348,22 @@ class _UniversalHTMLCompressor(HTMLParser):
 
 
 def _deduplicate_lines(lines: list[str]) -> list[str]:
-    """Удаляет подряд идущие дубли и повторяющиеся короткие элементы слайдеров."""
+    """Удаляет подряд идущие дубли, лишние разделители и повторы слайдеров."""
     result: list[str] = []
     seen_short_counts: dict[str, int] = {}
 
     for line in lines:
         stripped = line.strip()
         if not stripped:
-            if result and result[-1] != "":
+            if result and result[-1] not in ("", "---"):
                 result.append("")
+            continue
+
+        if stripped == "---":
+            while result and result[-1] == "":
+                result.pop()
+            if result and result[-1] != "---":
+                result.append("---")
             continue
 
         # Подряд идущие одинаковые строки (кроме таблиц с одинаковыми ценами)
@@ -318,6 +377,11 @@ def _deduplicate_lines(lines: list[str]) -> list[str]:
                 continue
 
         result.append(stripped)
+
+    while result and result[0] in ("", "---"):
+        result.pop(0)
+    while result and result[-1] in ("", "---"):
+        result.pop()
 
     return result
 
@@ -352,3 +416,34 @@ def compress_html(html: str) -> CompressedHTML:
         meta_description=meta_desc,
         sanitized_hidden_blocks=parser.sanitized_hidden_blocks,
     )
+
+
+def main() -> None:
+    cli = argparse.ArgumentParser(
+        description="Сжимает HTML в читаемый текст/таблицы для проверки перед отправкой в Qwen."
+    )
+    cli.add_argument("html_file", type=Path, help="Входной HTML-файл в UTF-8")
+    cli.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="Путь для сохранения (по умолчанию <html_file>.compressed.txt)",
+    )
+    args = cli.parse_args()
+
+    html = args.html_file.read_text(encoding="utf-8")
+    result = compress_html(html)
+    out_path = args.output or args.html_file.with_suffix(".compressed.txt")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(result.text, encoding="utf-8")
+
+    print(
+        f"Сохранено: {out_path} "
+        f"({result.raw_chars:,} -> {result.compressed_chars:,} символов, "
+        f"{result.compression_ratio}x, скрытых блоков удалено: {result.sanitized_hidden_blocks})"
+    )
+
+
+if __name__ == "__main__":
+    main()

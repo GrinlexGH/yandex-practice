@@ -8,10 +8,14 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from parser.html_compressor import compress_html
 from parser.schemas import (
@@ -401,9 +405,13 @@ def extract_from_html(
     ollama_url: str = DEFAULT_OLLAMA_URL,
     timeout: int = 600,
     verbose: bool = True,
+    compressed_output_path: Path | None = None,
 ) -> dict[str, Any]:
     """Полный цикл извлечения из HTML: сжатие -> Qwen (с fallback на чанки) -> архивный JSON."""
     compressed = compress_html(html)
+    if compressed_output_path is not None:
+        compressed_output_path.parent.mkdir(parents=True, exist_ok=True)
+        compressed_output_path.write_text(compressed.text, encoding="utf-8")
     content_hash = compute_content_hash(html)
 
     try:
@@ -526,9 +534,18 @@ def main() -> None:
         default=None,
         help="Файл журнала ошибок (JSONL в формате scrape_errors)",
     )
+    cli.add_argument(
+        "--no-save-compressed",
+        action="store_true",
+        help="Не сохранять рядом файл *.compressed.txt для наглядной проверки",
+    )
     args = cli.parse_args()
 
     output_file = args.output or args.html_file.with_suffix(".extracted.json")
+    compressed_out: Path | None = None
+    if not args.no_save_compressed:
+        base_name = output_file.name.removesuffix(".extracted.json").removesuffix(".json")
+        compressed_out = output_file.with_name(f"{base_name}.compressed.txt")
     error_log = args.error_log or args.html_file.with_name("scrape_errors.jsonl")
     source_ref = args.url or str(args.html_file.resolve())
 
@@ -541,6 +558,7 @@ def main() -> None:
             model=args.model,
             ollama_url=args.ollama_url,
             verbose=True,
+            compressed_output_path=compressed_out,
         )
         output_file.parent.mkdir(parents=True, exist_ok=True)
         output_file.write_text(
@@ -567,6 +585,8 @@ def main() -> None:
         f"Сохранено {len(result['items'])} записей в {output_file} "
         f"(сжатие HTML: {result['compression_stats']['compression_ratio']}x)"
     )
+    if compressed_out is not None:
+        print(f"Сжатый текст для проверки сохранён: {compressed_out}")
 
 
 if __name__ == "__main__":

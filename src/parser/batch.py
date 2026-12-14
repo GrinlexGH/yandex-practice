@@ -14,10 +14,14 @@ import argparse
 from collections import Counter, defaultdict
 import json
 from pathlib import Path
+import sys
 import time
 import tracemalloc
 from typing import Any
 from urllib.error import URLError
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from parser.extractor import (
     DEFAULT_MODEL,
@@ -105,6 +109,7 @@ def run_batch_extract(
     ollama_url: str = DEFAULT_OLLAMA_URL,
     pause_sec: float = 0.0,
     resume: bool = True,
+    save_compressed: bool = True,
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Пакетно извлекает сырые данные из всех HTML в папке с пропуском уже готовых."""
@@ -118,6 +123,9 @@ def run_batch_extract(
 
     for idx, html_path in enumerate(html_files, start=1):
         out_path = output_dir / f"{html_path.stem}.extracted.json"
+        compressed_path = (
+            output_dir / f"{html_path.stem}.compressed.txt" if save_compressed else None
+        )
         html = html_path.read_text(encoding="utf-8")
         content_hash = compute_content_hash(html)
 
@@ -145,6 +153,7 @@ def run_batch_extract(
                 model=model,
                 ollama_url=ollama_url,
                 verbose=verbose,
+                compressed_output_path=compressed_path,
             )
             out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
             processed += 1
@@ -278,6 +287,7 @@ def main() -> None:
     p_ext.add_argument("--ollama-url", type=str, default=DEFAULT_OLLAMA_URL)
     p_ext.add_argument("--pause", type=float, default=0.0)
     p_ext.add_argument("--no-resume", action="store_true")
+    p_ext.add_argument("--no-save-compressed", action="store_true")
 
     p_norm = sub.add_parser("normalize", help="Пакетная нормализация архива extracted JSON")
     p_norm.add_argument("extracted_dir", type=Path)
@@ -296,6 +306,7 @@ def main() -> None:
             ollama_url=args.ollama_url,
             pause_sec=args.pause,
             resume=not args.no_resume,
+            save_compressed=not args.no_save_compressed,
         )
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     elif args.command == "normalize":
