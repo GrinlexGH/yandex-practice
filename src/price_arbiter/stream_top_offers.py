@@ -52,7 +52,6 @@ class Offer:
         return cls(**{f.name: row.get(f.name) for f in fields(cls)})
 
 def iter_offers(
-    *,
     snapshot_id: int | None = None,
     rule_version: str | None = None,
     price_type: str | None = None,
@@ -103,20 +102,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Топ-N предложений по цене")
     parser.add_argument("--snapshot-id", type=int, default=None)
     parser.add_argument("--rule-version", default=None)
-    parser.add_argument("--price-type", default="exact")
     parser.add_argument("--top", type=int, default=500)
+    parser.add_argument("--price-type", default=["exact"], nargs="*", type=str)
     args = parser.parse_args()
 
-    stream = iter_offers(
-        snapshot_id=args.snapshot_id,
-        rule_version=args.rule_version,
-        price_type=args.price_type,
-    )
-    top = top_n_by_price(stream, args.top)
+    for price_type in args.price_type:
+        stream = iter_offers(
+            snapshot_id=args.snapshot_id,
+            rule_version=args.rule_version,
+            price_type=args.price_type[0],
+        )
+        top = top_n_by_price(stream, args.top)
 
-    print(f"Отобрано: {len(top)}")
-    for o in top[:10]:
-        print(f"  id={o.id}  {o.price_min}  {o.raw_operation}")
+        print(f"Отобрано: {len(top)} с типом цены {price_type}")
+        for o in top:
+            print(f"  id={o.id}  {o.price_min}  {o.raw_operation}")
+        
 
 
 if __name__ == "__main__":
