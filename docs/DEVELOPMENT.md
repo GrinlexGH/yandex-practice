@@ -93,7 +93,40 @@ uv run python -m parser.diff_snapshots data/normalized/snap_1.jsonl data/normali
 
 ```bash
 uv run python -m unittest discover -s tests/parser -v
+uv run python -m unittest discover -s tests/database -v
 
 # Живая проверка устойчивости Qwen на тестовой странице с 5 видами инъекций:
 uv run python -m parser.extractor tests/parser/fixtures/injection_attack.html -o data/extracted/injection_test.extracted.json
+```
+
+## Запуск пайплайна через PostgreSQL (`pipeline.cli`)
+
+Каждый этап читает необработанные записи из БД и сохраняет результат обратно (поддерживается перезапуск без дублей):
+
+```bash
+# 1. Создать снимок
+uv run python -m pipeline.cli snapshot create snap_1 --description "Первичный сбор"
+
+# 2. Загрузить источники (через Tavily или из CSV)
+uv run python -m pipeline.cli discover-tavily "замена термопасты ноутбук москва прайс" --city moscow -p 2
+uv run python -m pipeline.cli discover-csv results.csv --city moscow
+
+# 3. Скачать HTML в raw_pages
+uv run python -m pipeline.cli fetch --snapshot snap_1 --pause 1.0
+
+# 4. Очистить HTML через selector9 -> raw_pages.selected_html
+uv run python -m pipeline.cli select --snapshot snap_1 --batch-size 1 --threshold 0.5
+
+# 5. Извлечь сырые услуги и условия через Qwen -> extracted_pages
+uv run python -m pipeline.cli extract --snapshot snap_1 --pause 0.5
+
+# 6. Нормализовать порциями из extracted_pages -> offers (без запуска LLM)
+uv run python -m pipeline.cli normalize --snapshot snap_1 --chunk-size 20
+
+# 7. Завершить снимок и выгрузить аналитику + CSV offers
+uv run python -m pipeline.cli snapshot finish snap_1
+uv run python -m pipeline.cli analyze --snapshot snap_1 --rule-version v1 --out data/exports
+
+# 8. Сравнить два снимка (Часть 2)
+uv run python -m pipeline.cli diff --old snap_1 --new snap_2 --rule-version v1 -o data/reports/diff.json
 ```
