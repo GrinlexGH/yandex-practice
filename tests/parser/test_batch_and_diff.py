@@ -1,9 +1,9 @@
 """Тесты пакетной нормализации (порции vs целиком) и сравнения снимков (Часть 2)."""
 
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 from parser.batch import compute_group_stats, run_batch_normalize
 from parser.diff_snapshots import diff_snapshots, incremental_recalculate

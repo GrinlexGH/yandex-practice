@@ -3,7 +3,14 @@
 import unittest
 
 from parser.normalizer import normalize_extracted_payload
-from parser.schemas import CONDITION_KEYS, OPERATION_CODES, PRICE_TYPES, UNITS, WORK_SCOPES, validate_offer_record
+from parser.schemas import (
+    CONDITION_KEYS,
+    OPERATION_CODES,
+    PRICE_TYPES,
+    UNITS,
+    WORK_SCOPES,
+    validate_offer_record,
+)
 
 
 class TestNormalizer(unittest.TestCase):

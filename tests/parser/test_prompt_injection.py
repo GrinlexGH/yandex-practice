@@ -1,7 +1,7 @@
 """Тесты 4-слойной защиты от prompt injection (компрессор, разделители, grounding, нормализатор)."""
 
-from pathlib import Path
 import unittest
+from pathlib import Path
 
 from parser.extractor import (
     UNTRUSTED_CLOSE,

@@ -7,11 +7,11 @@ extracted/*.json пересчитывается за доли секунды.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import json
-from pathlib import Path
 import re
 import sys
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 if __package__ in (None, ""):
@@ -247,9 +247,8 @@ def _build_conditions(
                 conds["min_order"] = m.group(0)
                 break
 
-    if conds["surcharges"] == "unknown" and _is_known(cond_norm):
-        if _matches_any(cond_norm, cp["surcharges"]):
-            conds["surcharges"] = condition_raw
+    if conds["surcharges"] == "unknown" and _is_known(cond_norm) and _matches_any(cond_norm, cp["surcharges"]):
+        conds["surcharges"] = condition_raw
 
     return conds
 
@@ -263,9 +262,10 @@ def _assess_comparability(
     work_scope: str,
     security_flags: dict[str, Any] | None = None,
 ) -> tuple[bool, str | None]:
-    if security_flags:
-        if security_flags.get("injection_suspect") or security_flags.get("price_grounded") is False:
-            return False, "ungrounded_or_injection_suspect"
+    if security_flags and (
+        security_flags.get("injection_suspect") or security_flags.get("price_grounded") is False
+    ):
+        return False, "ungrounded_or_injection_suspect"
     if is_pure_part:
         return False, "part_only_not_service"
     if is_non_laptop:
@@ -324,7 +324,7 @@ def normalize_extracted_payload(
     page_currency = doc.get("page_currency", "RUB")
     rule_version = active_rules["rule_version"]
     llm_model = doc.get("llm_model")
-    parsed_at = datetime.now(timezone.utc).isoformat()
+    parsed_at = datetime.now(UTC).isoformat()
 
     offers: list[dict[str, Any]] = []
     seen_page_items: dict[tuple[str, str | None], int] = {}

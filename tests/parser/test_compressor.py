@@ -1,7 +1,7 @@
 """Тесты универсального HTML-компрессора на реальных примерах из cites/."""
 
-from pathlib import Path
 import unittest
+from pathlib import Path
 
 from parser.html_compressor import compress_html
 

@@ -119,7 +119,7 @@ def default_page_conditions() -> dict[str, str]:
 def validate_extracted_payload(payload: Any) -> dict[str, Any]:
     """Проверяет и нормализует пустые строки в ответе LLM."""
     if not isinstance(payload, dict):
-        raise ValueError("Ожидался JSON-объект с полями page_currency, page_conditions, items.")
+        raise TypeError("Ожидался JSON-объект с полями page_currency, page_conditions, items.")
 
     expected_top = {"page_currency", "page_conditions", "items"}
     if set(payload.keys()) != expected_top:
@@ -139,12 +139,12 @@ def validate_extracted_payload(payload: Any) -> dict[str, Any]:
     for key in PAGE_CONDITION_KEYS:
         val = page_conds[key]
         if not isinstance(val, str):
-            raise ValueError(f"page_conditions.{key} должно быть строкой.")
+            raise TypeError(f"page_conditions.{key} должно быть строкой.")
         page_conds[key] = val.strip() if val.strip() else "unknown"
 
     items = payload["items"]
     if not isinstance(items, list):
-        raise ValueError("Поле items должно быть массивом.")
+        raise TypeError("Поле items должно быть массивом.")
 
     item_fields = ("service_raw", "price_raw", "unit_raw", "condition_raw", "evidence_quote")
     expected_item_keys = set(item_fields)
@@ -167,7 +167,7 @@ def validate_extracted_payload(payload: Any) -> dict[str, Any]:
         for opt_field in ("unit_raw", "condition_raw", "evidence_quote"):
             val = row[opt_field]
             if not isinstance(val, str):
-                raise ValueError(f"Запись {idx}: поле {opt_field} должно быть строкой.")
+                raise TypeError(f"Запись {idx}: поле {opt_field} должно быть строкой.")
             row[opt_field] = val.strip() if val.strip() else "unknown"
 
         cleaned_items.append(row)
