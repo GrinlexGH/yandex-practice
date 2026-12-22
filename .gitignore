@@ -14,4 +14,5 @@ env/
 Thumbs.db
 
 # Local scratch outputs
-data/
+data/*
+!data/sources_spb.csv
