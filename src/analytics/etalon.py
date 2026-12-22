@@ -13,47 +13,122 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import csv
+import hashlib
 import json
 import math
 import random
 import statistics
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from parser.schemas import (
+    CONDITION_KEYS,
+    OPERATION_CODES,
+    PRICE_TYPES,
+    UNITS,
+    WORK_SCOPES,
+)
 
-# Типы цен, которые в кейсе относятся к условным (для требования «>= 20% условных цен»)
-CONDITIONAL_PRICE_TYPES = frozenset({"from", "zero_conditional", "negotiable"})
+SOURCE_FIELDNAMES = [
+    "company_group", "company_name", "url", "source_platform",
+    "discovery_type", "search_query", "source_kind", "city",
+]
 
-ETALON_FIELDNAMES = [
-    "sample_id",
-    "company_name",
-    "company_group",
-    "url",
-    "raw_operation",
-    "raw_price",
-    "condition_text",
-    "evidence_quote",
-    "pred_operation_code",
-    "pred_price_type",
-    "pred_price_min",
-    "pred_price_max",
-    "pred_work_scope",
-    "pred_parts_condition",
-    "true_operation_code",
-    "true_price_type",
-    "true_price_min",
-    "true_price_max",
-    "true_work_scope",
-    "true_parts_condition",
+def search_channel(row: dict[str, str]) -> str:
+    """catalog (Zoon, 2ГИС), tavily (поиск через Tavily) или manual (ручной поиск)."""
+    platform = row.get("source_platform", "").strip().casefold()
+    if row.get("discovery_type") == "catalog" or platform in ("zoon", "2гис", "2gis"):
+        return "catalog"
+    return "tavily" if platform == "tavily" else "manual"
+
+
+def url_key(url: str) -> str:
+    return url.strip().rstrip("/")
+
+
+def load_sources(path: Path) -> dict[str, dict[str, str]]:
+    """URL -> строка реестра."""
+    with path.open("r", encoding="utf-8-sig", newline="") as fh:
+        return {url_key(row["url"]): row for row in csv.DictReader(fh)}
+
+
+def apply_sources(
+    offers: list[dict[str, Any]], sources: dict[str, dict[str, str]]
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Дополняет offers компанией и каналом поиска из реестра."""
+    kept: list[dict[str, Any]] = []
+    unknown: set[str] = set()
+    local = 0
+    for offer in offers:
+        source = sources.get(url_key(offer["url"]))
+        if source is not None:
+            kept.append(
+                {
+                    **offer,
+                    "url": source["url"],
+                    "company_name": source["company_name"],
+                    "company_group": source["company_group"] or source["company_name"],
+                    "channel": search_channel(source),
+                    "source_row": {k: source.get(k, "") for k in SOURCE_FIELDNAMES},
+                }
+            )
+        elif offer["url"] and not offer["url"].startswith(("http://", "https://")):
+            # `parser.batch` по папке HTML не знает URL: оставляем строку с именем файла
+            local += 1
+            kept.append({**offer, "company_name": offer["url"], "company_group": offer["url"]})
+        else:
+            unknown.add(offer["url"])
+    if offers and not kept:
+        raise ValueError(
+            "Ни одна строка offers не сопоставлена с реестром. "
+            f"Пример URL: {next(iter(unknown), '—')!r}"
+        )
+    return kept, {"unknown_urls": sorted(unknown), "local_file_rows": local}
+
+
+# Условные цены (берём широко, чтобы требование 20% выполнялось при любой трактовке)
+CONDITIONAL_PRICE_TYPES = frozenset({"from", "range", "zero_conditional", "negotiable"})
+
+# Все условия, кроме parts, содержат свободный текст, поэтому в эталоне проверяется
+# только факт: условие указано (stated) или нет (unknown).
+LABEL_FIELDS = ("operation_code", "price_type", "unit", "work_scope", *CONDITION_KEYS)
+
+# Допустимые значения берутся из parser/schemas.py, то есть из CHECK-ограничений БД
+VOCAB = {
+    "operation_code": (*OPERATION_CODES, "none"),
+    "price_type": PRICE_TYPES,
+    "unit": UNITS,
+    "work_scope": WORK_SCOPES,
+    "parts": ("included", "excluded", "unknown"),
+    **{key: ("stated", "unknown") for key in CONDITION_KEYS if key != "parts"},
+}
+
+# Без этих колонок метрики были бы посчитаны по значениям по умолчанию
+REQUIRED_COLUMNS = (
+    "operation_code", "raw_operation", "raw_price", "price_type",
+    "price_min", "price_max", "unit", "work_scope", "conditions",
+)
+
+def _condition_label(key: str, value: str) -> str:
+    if key == "parts":
+        return value or "unknown"
+    return "unknown" if value in ("", "unknown") else "stated"
+
+BLIND_FIELDNAMES = [
+    *SOURCE_FIELDNAMES,
+    "sample_id", "raw_operation", "raw_price", "row_exists",
+    "true_operation_code", "true_price_type", "true_price_min", "true_price_max",
+    "true_unit", "true_work_scope", *(f"true_{key}" for key in CONDITION_KEYS),
     "error_comment",
 ]
 
 SCENARIO_FIELDNAMES = [
+    "rank",
+    "channel",
     "company_group",
     "company_name",
     "url",
@@ -71,7 +146,6 @@ SCENARIO_FIELDNAMES = [
     "status_note",
 ]
 
-
 def _parse_float(value: Any) -> float | None:
     if value is None:
         return None
@@ -85,18 +159,24 @@ def _parse_float(value: Any) -> float | None:
     except ValueError:
         return None
 
-
 def _parse_conditions(raw: Any) -> dict[str, str]:
-    if isinstance(raw, dict):
-        return {str(k): str(v) for k, v in raw.items()}
-    if isinstance(raw, str) and raw.strip():
+    """dict из JSONL, JSON-строка или repr(dict) из CSV; нечитаемое значение — ошибка."""
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
         try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                return {str(k): str(v) for k, v in parsed.items()}
+            raw = json.loads(text)
         except ValueError:
-            pass
-    return {}
+            try:
+                raw = ast.literal_eval(text)
+            except (ValueError, SyntaxError):
+                raise ValueError(f"Не удалось разобрать conditions: {text[:80]!r}") from None
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise TypeError(f"conditions должен быть объектом, получено: {raw!r}")
+    return {str(k): str(v) for k, v in raw.items()}
 
 
 def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -104,7 +184,8 @@ def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
     meta = row.get("source_meta") if isinstance(row.get("source_meta"), dict) else {}
     conditions = _parse_conditions(row.get("conditions"))
 
-    url = str(row.get("url") or row.get("source_url") or row.get("source_file") or "").strip()
+    url = str(row.get("url") or row.get("source_url") or meta.get("url") or meta.get("source_url")
+        or row.get("source_file") or "").strip()
     company_name = str(
         row.get("company_name") or meta.get("company_name") or row.get("company_group") or url
     ).strip()
@@ -133,252 +214,331 @@ def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _check_columns(columns: Any, where: str) -> None:
+    missing = [name for name in REQUIRED_COLUMNS if name not in columns]
+    if not {"url", "source_url"} & set(columns):
+        missing.append("url или source_url")
+    if missing:
+        raise ValueError(f"{where}: нет полей {', '.join(missing)}. Есть: {', '.join(columns)}")
+
+
 def load_offers(path: Path) -> list[dict[str, Any]]:
     """Читает offers из `.jsonl` или `.csv`."""
     suffix = path.suffix.lower()
     rows: list[dict[str, Any]] = []
     if suffix == ".jsonl":
         with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
+            for number, line in enumerate(fh, start=1):
                 line = line.strip()
                 if line:
-                    rows.append(_normalize_row(json.loads(line)))
+                    record = json.loads(line)
+                    _check_columns(record, f"{path.name}, строка {number}")
+                    rows.append(_normalize_row(record))
     elif suffix == ".csv":
         with path.open("r", encoding="utf-8-sig", newline="") as fh:
-            for raw in csv.DictReader(fh):
+            reader = csv.DictReader(fh)
+            _check_columns(reader.fieldnames or [], path.name)
+            for raw in reader:
                 rows.append(_normalize_row(raw))
     else:
         raise ValueError(f"Ожидался файл .csv или .jsonl, получен: {path.name}")
     return rows
 
 
+def _fingerprint(o: dict[str, Any]) -> tuple[str, str, str]:
+    return (o["url"], o["raw_operation"].casefold(), o["raw_price"].casefold())
+
+
+def _safe_cell(value: str) -> str:
+    """Текст с чужих сайтов не должен исполниться как формула в Excel."""
+    return "'" + value if value.startswith(("=", "+", "-", "@")) else value
+
+
 def build_etalon_sample(
     offers: list[dict[str, Any]],
     *,
-    min_rows: int = 35,
+    min_rows: int = 40,
     min_conditional_share: float = 0.22,
-    only_mapped_operations: bool = False,
+    min_per_other_stratum: int = 5,
     seed: int = 42,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Стратифицированно отбирает выборку для ручного эталона (>=30 строк и >=20% условных цен)."""
-    pool = (
-        [o for o in offers if o["operation_code"]]
-        if only_mapped_operations
-        else list(offers)
-    )
-    if not pool:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Возвращает (слепой лист, ключ с предсказаниями, манифест)."""
+    unique: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for o in offers:
+        unique.setdefault(_fingerprint(o), o)
+    if not unique:
         raise ValueError("Входной датасет пуст — нечего отбирать для эталона.")
 
     rng = random.Random(seed)
-    conditional_pool = [o for o in pool if o["price_type"] in CONDITIONAL_PRICE_TYPES]
-    other_pool = [o for o in pool if o["price_type"] not in CONDITIONAL_PRICE_TYPES]
+    strata: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for fp in sorted(unique):  # результат не зависит от порядка строк во входном файле
+        strata[unique[fp]["price_type"]].append(unique[fp])
 
-    required_conditional = (
-        min(len(conditional_pool), math.ceil(len(conditional_pool) * min_conditional_share))
-        if conditional_pool
-        else 0
-    )
-    target_total = min(len(pool), max(min_rows, required_conditional))
+    quota: dict[str, int] = {}
+    for pt, items in strata.items():
+        if pt in CONDITIONAL_PRICE_TYPES:
+            quota[pt] = math.ceil(len(items) * min_conditional_share)
+        else:
+            quota[pt] = min(len(items), min_per_other_stratum)
 
-    # Приоритет: целевые операции и разные компании, чтобы выборка была репрезентативной
-    def _stratified_pick(items: list[dict[str, Any]], k: int) -> list[dict[str, Any]]:
-        if k <= 0 or not items:
-            return []
-        if k >= len(items):
-            picked = list(items)
-            rng.shuffle(picked)
-            return picked
+    # Добор до min_rows: очередная строка идёт в страту с наименьшей долей покрытия
+    target = min(min_rows, len(unique))
+    while sum(quota.values()) < target:
+        pt = min(
+            (p for p in sorted(strata) if quota[p] < len(strata[p])),
+            key=lambda p: quota[p] / len(strata[p]),
+        )
+        quota[pt] += 1
 
-        # Сначала по одной строке из разных (operation_code, company_group)
-        buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for item in items:
-            key = f"{item['operation_code'] or 'other'}|{item['price_type']}"
-            buckets[key].append(item)
-        for bucket in buckets.values():
-            rng.shuffle(bucket)
-
-        selected: list[dict[str, Any]] = []
-        bucket_keys = sorted(buckets.keys())
-        while len(selected) < k:
-            progressed = False
-            for bk in bucket_keys:
-                if buckets[bk] and len(selected) < k:
-                    selected.append(buckets[bk].pop())
-                    progressed = True
-            if not progressed:
-                break
-        return selected
-
-    picked_conditional = _stratified_pick(conditional_pool, required_conditional)
-    remaining_slots = max(0, target_total - len(picked_conditional))
-    picked_other = _stratified_pick(other_pool, remaining_slots)
-
-    # Если обычных строк не хватило до target_total, добираем оставшимися условными
-    picked = picked_conditional + picked_other
-    if len(picked) < target_total:
-        used_ids = {id(x) for x in picked}
-        leftovers = [o for o in conditional_pool if id(o) not in used_ids]
-        picked.extend(_stratified_pick(leftovers, target_total - len(picked)))
-
+    company_hits: Counter[str] = Counter()
+    operation_hits: Counter[str] = Counter()
+    picked: list[dict[str, Any]] = []
+    for pt in sorted(strata):
+        items = list(strata[pt])
+        rng.shuffle(items)
+        for _ in range(quota[pt]):
+            # сначала компании и операции, которых в выборке ещё мало
+            best = min(
+                items,
+                key=lambda o: (company_hits[o["company_group"]], operation_hits[o["operation_code"]]),
+            )
+            items.remove(best)
+            picked.append(best)
+            company_hits[best["company_group"]] += 1
+            operation_hits[best["operation_code"]] += 1
     rng.shuffle(picked)
 
-    sample_rows: list[dict[str, Any]] = []
+    blind: list[dict[str, Any]] = []
+    key: list[dict[str, Any]] = []
     for idx, o in enumerate(picked, start=1):
-        sample_rows.append(
-            {
-                "sample_id": idx,
-                "company_name": o["company_name"],
-                "company_group": o["company_group"],
-                "url": o["url"],
-                "raw_operation": o["raw_operation"],
-                "raw_price": o["raw_price"],
-                "condition_text": o["condition_text"],
-                "evidence_quote": o["evidence_quote"],
-                "pred_operation_code": o["operation_code"] or "none",
-                "pred_price_type": o["price_type"],
-                "pred_price_min": "" if o["price_min"] is None else o["price_min"],
-                "pred_price_max": "" if o["price_max"] is None else o["price_max"],
-                "pred_work_scope": o["work_scope"],
-                "pred_parts_condition": o["conditions"].get("parts", "unknown"),
-                "true_operation_code": "",
-                "true_price_type": "",
-                "true_price_min": "",
-                "true_price_max": "",
-                "true_work_scope": "",
-                "true_parts_condition": "",
-                "error_comment": "",
-            }
+        row = {name: "" for name in BLIND_FIELDNAMES}
+        row["url"] = o["url"]
+        row.update(o.get("source_row", {}))  # значения из реестра как есть
+        row.update(
+            sample_id=idx,
+            raw_operation=_safe_cell(o["raw_operation"]),
+            raw_price=_safe_cell(o["raw_price"]),
         )
+        blind.append(row)
 
-    cond_in_sample = sum(1 for r in sample_rows if r["pred_price_type"] in CONDITIONAL_PRICE_TYPES)
-    cond_total = len(conditional_pool)
-    cond_share_pct = round(100.0 * cond_in_sample / cond_total, 2) if cond_total else 100.0
+        pred = {
+            "sample_id": idx,
+            "url": o["url"],
+            "company_group": o["company_group"],
+            "channel": o.get("channel", ""),
+            "stratum": o["price_type"],
+            "weight": round(len(strata[o["price_type"]]) / quota[o["price_type"]], 6),
+            "operation_code": o["operation_code"] or "none",
+            "price_type": o["price_type"],
+            "price_min": "" if o["price_min"] is None else o["price_min"],
+            "price_max": "" if o["price_max"] is None else o["price_max"],
+            "unit": o["unit"],
+            "work_scope": o["work_scope"],
+        }
+        for cond in CONDITION_KEYS:
+            pred[cond] = _condition_label(cond, o["conditions"].get(cond, "unknown"))
+        for field in LABEL_FIELDS:
+            if pred[field] not in VOCAB[field]:
+                raise ValueError(f"Неизвестное значение {field}={pred[field]!r}: обновите VOCAB")
+        key.append(pred)
 
-    meta = {
-        "pool_total_rows": len(pool),
-        "pool_conditional_rows": cond_total,
-        "sample_rows": len(sample_rows),
-        "sample_conditional_rows": cond_in_sample,
-        "conditional_coverage_pct": cond_share_pct,
-        "meets_min_30_rows": len(sample_rows) >= 30,
-        "meets_min_20pct_conditional": cond_share_pct >= 20.0,
+    cond_pool = sum(len(v) for p, v in strata.items() if p in CONDITIONAL_PRICE_TYPES)
+    cond_sample = sum(quota[p] for p in strata if p in CONDITIONAL_PRICE_TYPES)
+    manifest = {
+        "seed": seed,
+        "input_rows": len(offers),
+        "unique_rows": len(unique),
+        "sample_rows": len(picked),
+        "sample_companies": len(company_hits),
+        "strata": {p: {"pool": len(strata[p]), "sample": quota[p]} for p in sorted(strata)},
+        "pool_conditional_rows": cond_pool,
+        "sample_conditional_rows": cond_sample,
+        "conditional_coverage_pct": round(100.0 * cond_sample / cond_pool, 2) if cond_pool else None,
+        "required_conditional_rows": math.ceil(cond_pool * 0.2),
+        "meets_min_30_rows": len(picked) >= 30,
+        "meets_min_20pct_conditional": cond_sample >= math.ceil(cond_pool * 0.2),
+        "vocab": {k: list(v) for k, v in VOCAB.items()},
     }
-    return sample_rows, meta
+    return blind, key, manifest
 
 
-def _norm_label(val: Any) -> str:
-    text = str(val or "").strip().casefold()
-    return "" if text in ("none", "null", "") else text
+def build_recall_pages(urls: list[str], *, pages: int = 6, seed: int = 42) -> list[dict[str, str]]:
+    """Случайные страницы, которые человек размечает целиком, чтобы найти пропуски парсера."""
+    unique = sorted({u for u in urls if u})
+    chosen = random.Random(seed).sample(unique, min(pages, len(unique)))
+    return [{"url": u, "operation_code": "", "raw_operation": "", "price_min": "", "price_max": ""} for u in chosen]
+
+
+def _read_table(path: Path) -> list[dict[str, str]]:
+    """Читает CSV с разделителем ';' или ',' (Excel меняет его в зависимости от локали)."""
+    with path.open("r", encoding="utf-8-sig", newline="") as fh:
+        header = fh.readline()
+        fh.seek(0)
+        delimiter = ";" if header.count(";") > header.count(",") else ","
+        return [
+            {k: (v or "").strip() for k, v in row.items() if k}
+            for row in csv.DictReader(fh, delimiter=delimiter)
+        ]
+
+
+def _number(text: Any) -> float | None:
+    """'1 300', '1300,0' -> 1300.0; пусто -> None; мусор -> ValueError."""
+    cleaned = "".join(str(text or "").split()).replace(",", ".")
+    return float(cleaned) if cleaned else None
 
 
 def _same_number(a: Any, b: Any) -> bool:
-    fa, fb = _parse_float(a), _parse_float(b)
-    if fa is None and fb is None:
-        return True
+    fa, fb = _number(a), _number(b)
     if fa is None or fb is None:
-        return False
+        return fa is fb
     return abs(fa - fb) < 1e-6
 
 
-def evaluate_etalon_csv(checked_csv: Path) -> dict[str, Any]:
-    """Считает точность по заполненной таблице эталона с явным числителем и знаменателем."""
-    with checked_csv.open("r", encoding="utf-8-sig", newline="") as fh:
-        rows = list(csv.DictReader(fh))
-
-    checked_rows = [
-        r
-        for r in rows
-        if any(
-            (r.get(col) or "").strip()
-            for col in (
-                "true_operation_code",
-                "true_price_type",
-                "true_price_min",
-                "true_work_scope",
-                "true_parts_condition",
-            )
-        )
-    ]
-    n = len(checked_rows)
-    if n == 0:
-        raise ValueError("В файле эталона нет заполненных колонок true_*.")
-
-    hits = {
-        "operation_code": 0,
-        "price_type": 0,
-        "price_min": 0,
-        "work_scope": 0,
-        "parts_condition": 0,
-        "full_row": 0,
+def _ratio(num: int, den: int) -> dict[str, Any]:
+    """Доля с числителем, знаменателем и 95% интервалом Уилсона."""
+    if not den:
+        return {"numerator": num, "denominator": 0, "pct": None, "ci95_pct": None}
+    z, p = 1.96, num / den
+    base = 1 + z * z / den
+    center = (p + z * z / (2 * den)) / base
+    half = z * math.sqrt(p * (1 - p) / den + z * z / (4 * den * den)) / base
+    return {
+        "numerator": num,
+        "denominator": den,
+        "pct": round(100 * p, 2),
+        "ci95_pct": [round(100 * max(0.0, center - half), 1), round(100 * min(1.0, center + half), 1)],
     }
-    cond_total = 0
-    cond_price_type_hits = 0
+
+
+def _validate(filled: list[dict[str, str]], key: dict[str, dict[str, str]], vocab: dict[str, list[str]]) -> None:
+    problems: list[str] = []
+    ids = [r.get("sample_id", "") for r in filled]
+    if sorted(ids) != sorted(key):
+        problems.append("набор sample_id не совпадает с ключом (строки удалены, добавлены или повторены)")
+    for r in filled:
+        sid = r.get("sample_id", "")
+        if sid not in key:
+            continue
+        if r.get("url") != key[sid]["url"]:
+            problems.append(f"#{sid}: изменён url")
+        exists = r.get("row_exists", "").casefold()
+        if exists not in ("yes", "no"):
+            problems.append(f"#{sid}: row_exists должен быть yes или no")
+        if exists != "yes":
+            continue
+        for field in LABEL_FIELDS:
+            value = r.get(f"true_{field}", "").casefold()
+            if value not in vocab[field]:
+                problems.append(f"#{sid}: true_{field}='{value}', допустимо: {', '.join(vocab[field])}")
+        try:
+            low, high = _number(r.get("true_price_min")), _number(r.get("true_price_max"))
+        except ValueError:
+            problems.append(f"#{sid}: цена должна быть числом")
+            continue
+        ptype = r.get("true_price_type", "").casefold()
+        if ptype in ("exact", "from", "range", "zero_conditional") and low is None:
+            problems.append(f"#{sid}: для {ptype} нужна true_price_min")
+        if ptype in ("exact", "range", "zero_conditional") and high is None:
+            problems.append(f"#{sid}: для {ptype} нужна true_price_max")
+    if problems:
+        raise ValueError("Эталон заполнен с ошибками:\n" + "\n".join(problems))
+
+
+def evaluate_etalon(filled_csv: Path, key_csv: Path, manifest_json: Path) -> dict[str, Any]:
+    """Сравнивает ручную разметку с ключом. Неполная или некорректная разметка отклоняется."""
+    filled = _read_table(filled_csv)
+    key = {r["sample_id"]: r for r in _read_table(key_csv)}
+    manifest = json.loads(manifest_json.read_text(encoding="utf-8"))
+    _validate(filled, key, manifest["vocab"])
+
+    existing = [r for r in filled if r["row_exists"].casefold() == "yes"]
+    fields = [*LABEL_FIELDS, "price_min", "price_max"]
+    hits: Counter[str] = Counter()
+    weighted_hits = weight_total = 0.0
+    cond_total = cond_hits = 0
+    by_channel: dict[str, Counter[str]] = defaultdict(Counter)
     errors: list[dict[str, Any]] = []
 
-    for r in checked_rows:
-        op_ok = _norm_label(r.get("pred_operation_code")) == _norm_label(r.get("true_operation_code"))
-        pt_ok = _norm_label(r.get("pred_price_type")) == _norm_label(r.get("true_price_type"))
-        pm_ok = _same_number(r.get("pred_price_min"), r.get("true_price_min"))
-        ws_ok = _norm_label(r.get("pred_work_scope")) == _norm_label(r.get("true_work_scope"))
-        parts_ok = _norm_label(r.get("pred_parts_condition")) == _norm_label(r.get("true_parts_condition"))
-
-        hits["operation_code"] += int(op_ok)
-        hits["price_type"] += int(pt_ok)
-        hits["price_min"] += int(pm_ok)
-        hits["work_scope"] += int(ws_ok)
-        hits["parts_condition"] += int(parts_ok)
-
-        all_ok = op_ok and pt_ok and pm_ok and ws_ok
-        hits["full_row"] += int(all_ok)
-
-        true_pt = _norm_label(r.get("true_price_type"))
-        if true_pt in CONDITIONAL_PRICE_TYPES:
-            cond_total += 1
-            cond_price_type_hits += int(pt_ok)
-
-        if not all_ok or not parts_ok:
-            mismatches = []
-            if not op_ok:
-                mismatches.append(f"op: {r.get('pred_operation_code')} != {r.get('true_operation_code')}")
-            if not pt_ok:
-                mismatches.append(f"price_type: {r.get('pred_price_type')} != {r.get('true_price_type')}")
-            if not pm_ok:
-                mismatches.append(f"price_min: {r.get('pred_price_min')} != {r.get('true_price_min')}")
-            if not ws_ok:
-                mismatches.append(f"work_scope: {r.get('pred_work_scope')} != {r.get('true_work_scope')}")
-            if not parts_ok:
-                mismatches.append(f"parts: {r.get('pred_parts_condition')} != {r.get('true_parts_condition')}")
+    for r in filled:
+        sid = r["sample_id"]
+        pred = key[sid]
+        weight = float(pred["weight"])
+        weight_total += weight
+        group = by_channel[pred.get("channel") or "unknown"]
+        group["total"] += 1
+        wrong: list[str] = []
+        if r["row_exists"].casefold() == "no":
+            wrong.append("строки нет в источнике")
+        else:
+            for field in fields:
+                truth = r.get(f"true_{field}", "")
+                if field.startswith("price_") and field != "price_type":
+                    ok = _same_number(pred[field], truth)
+                else:
+                    ok = pred[field].casefold() == truth.casefold()
+                hits[field] += ok
+                if not ok:
+                    wrong.append(f"{field}: {pred[field] or '∅'} -> {truth or '∅'}")
+            if r["true_price_type"].casefold() in CONDITIONAL_PRICE_TYPES:
+                cond_total += 1
+                cond_hits += pred["price_type"] == r["true_price_type"].casefold()
+        if wrong:
             errors.append(
                 {
-                    "sample_id": r.get("sample_id"),
-                    "company_name": r.get("company_name"),
-                    "url": r.get("url"),
-                    "raw_operation": r.get("raw_operation"),
-                    "raw_price": r.get("raw_price"),
-                    "mismatches": mismatches,
-                    "comment": (r.get("error_comment") or "").strip(),
+                    "sample_id": sid,
+                    "url": pred["url"],
+                    "raw_operation": r.get("raw_operation", ""),
+                    "mismatches": "; ".join(wrong),
+                    "comment": r.get("error_comment", ""),
                 }
             )
+        else:
+            weighted_hits += weight
+            hits["full_row"] += 1
+            group["ok"] += 1
 
-    def _ratio(num: int, den: int) -> dict[str, Any]:
-        return {
-            "numerator": num,
-            "denominator": den,
-            "accuracy_pct": round(100.0 * num / den, 2) if den else None,
-        }
-
+    n = len(filled)
+    required = manifest["required_conditional_rows"]
     return {
         "checked_rows": n,
         "meets_min_30_rows": n >= 30,
-        "metrics": {k: _ratio(v, n) for k, v in hits.items()},
-        "conditional_price_type_accuracy": _ratio(cond_price_type_hits, cond_total),
+        "row_exists": _ratio(len(existing), n),
+        "metrics": {f: _ratio(hits[f], len(existing)) for f in fields},
+        "full_row": _ratio(hits["full_row"], n),
+        "full_row_weighted_pct": round(100 * weighted_hits / weight_total, 2),
+        "full_row_by_channel": {k: _ratio(c["ok"], c["total"]) for k, c in sorted(by_channel.items())},
+        "conditional_price_type_accuracy": _ratio(cond_hits, cond_total),
+        "conditional_checked": cond_total,
+        "conditional_required": required,
+        "meets_min_20pct_conditional": cond_total >= required,
         "error_count": len(errors),
         "errors": errors,
     }
 
 
+def evaluate_recall(recall_csv: Path, offers: list[dict[str, Any]]) -> dict[str, Any]:
+    """Доля найденных парсером строк из тех, что человек нашёл на страницах."""
+    manual = [r for r in _read_table(recall_csv) if r.get("raw_operation")]
+    available: Counter[tuple[Any, ...]] = Counter()
+    for o in {_fingerprint(o): o for o in offers}.values():
+        available[(o["url"], o["operation_code"], o["price_min"], o["price_max"])] += 1
+
+    missed: list[dict[str, str]] = []
+    for r in manual:
+        k = (r["url"], r["operation_code"], _number(r.get("price_min")), _number(r.get("price_max")))
+        if available[k] > 0:
+            available[k] -= 1
+        else:
+            missed.append(r)
+    return {"recall": _ratio(len(manual) - len(missed), len(manual)), "missed": missed}
+
+
+
 def _find_separate_paid_diagnostics(company_offers: list[dict[str, Any]]) -> float | None:
     """Возвращает стоимость диагностики только если на странице подтверждена её отдельная оплата > 0."""
+    # «Бесплатно при ремонте»: в стоимость ремонта диагностику не добавляем
+    if any(o["work_scope"] == "diagnostics_only" and o["price_type"] == "zero_conditional" for o in company_offers):
+        return 0.0
     for o in company_offers:
         if o["work_scope"] == "diagnostics_only":
             if o["price_type"] in ("exact", "from") and o["price_min"] is not None and o["price_min"] > 0:
@@ -408,7 +568,10 @@ def build_scenario_table(
     scenario_rows: list[dict[str, Any]] = []
     confirmed_values: list[float] = []
 
-    for group_key in sorted(by_company.keys()):
+    # Случайный, но воспроизводимый порядок: не берём первые компании по алфавиту
+    group_keys = sorted(by_company)
+    random.Random(42).shuffle(group_keys)
+    for group_key in group_keys:
         comp_offers = by_company[group_key]
         op_matches = [o for o in comp_offers if o["operation_code"] == operation_code]
         if not op_matches:
@@ -456,6 +619,7 @@ def build_scenario_table(
 
         scenario_rows.append(
             {
+                "channel": best.get("channel", ""),
                 "company_group": best["company_group"],
                 "company_name": best["company_name"],
                 "url": best["url"],
@@ -476,6 +640,17 @@ def build_scenario_table(
         if len(scenario_rows) >= limit_companies:
             break
 
+    # Ранжируем по цене; при равной цене выше то предложение, где известно больше условий.
+    # Неподтверждённые идут в конце без места в рейтинге.
+    def _order(row: dict[str, Any]) -> tuple[bool, float, int]:
+        unknown = row["confirmed_min_rub"] == "unknown"
+        known = sum(row[f"{k}_condition"] != "unknown" for k in ("parts", "callout", "diagnostics"))
+        return unknown, 0.0 if unknown else row["confirmed_min_rub"], -known
+
+    scenario_rows.sort(key=_order)
+    for place, row in enumerate(scenario_rows, start=1):
+        row["rank"] = "" if row["confirmed_min_rub"] == "unknown" else place
+
     summary = {
         "operation_code": operation_code,
         "companies_checked": len(scenario_rows),
@@ -488,10 +663,12 @@ def build_scenario_table(
     return scenario_rows, summary
 
 
-def _write_csv(path: Path, fieldnames: list[str], rows: list[dict[str, Any]]) -> None:
+def _write_csv(
+    path: Path, fieldnames: list[str], rows: list[dict[str, Any]], delimiter: str = ","
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8-sig", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer = csv.DictWriter(fh, fieldnames=fieldnames, delimiter=delimiter)
         writer.writeheader()
         writer.writerows(rows)
 
@@ -502,17 +679,19 @@ def main() -> None:
     )
     sub = cli.add_subparsers(dest="command", required=True)
 
-    p_sample = sub.add_parser("sample", help="Сформировать etalon_sample.csv (>=30 строк и >=20% условных цен)")
-    p_sample.add_argument("input_file", type=Path, help="Входной offers.csv или normalized.jsonl")
-    p_sample.add_argument("-o", "--output", type=Path, default=Path("data/etalon/etalon_sample.csv"))
-    p_sample.add_argument("--size", type=int, default=40, help="Минимум строк в выборке (по умолчанию 40)")
-    p_sample.add_argument("--cond-share", type=float, default=0.22, help="Минимальная доля условных цен (по умолчанию 0.22)")
-    p_sample.add_argument("--only-mapped", action="store_true", help="Отбирать только 5 целевых операций")
+    p_sample = sub.add_parser("sample", help="Сформировать слепой лист, ключ и страницы для полноты")
+    p_sample.add_argument("input_file", type=Path, help="offers.csv или normalized.jsonl")
+    p_sample.add_argument("-d", "--out-dir", type=Path, default=Path("data/etalon"))
+    p_sample.add_argument("--size", type=int, default=40)
+    p_sample.add_argument("--cond-share", type=float, default=0.22)
+    p_sample.add_argument("--recall-pages", type=int, default=6)
     p_sample.add_argument("--seed", type=int, default=42)
+    p_sample.add_argument("--force", action="store_true", help="Перезаписать существующую разметку")
 
-    p_eval = sub.add_parser("evaluate", help="Посчитать точность по заполненному etalon_checked.csv")
-    p_eval.add_argument("checked_csv", type=Path, help="Заполненный вручную CSV эталона")
-    p_eval.add_argument("-o", "--output", type=Path, default=None, help="Сохранить JSON-отчёт метрик")
+    p_eval = sub.add_parser("evaluate", help="Посчитать метрики по заполненному листу")
+    p_eval.add_argument("--dir", type=Path, default=Path("data/etalon"))
+    p_eval.add_argument("--offers", type=Path, help="offers для расчёта полноты (recall)")
+    p_eval.add_argument("-o", "--output", type=Path, default=Path("data/reports/etalon.json"))
 
     p_scen = sub.add_parser("scenario", help="Проверить один сценарий на 10–15 независимых компаниях")
     p_scen.add_argument("input_file", type=Path, help="Входной offers.csv или normalized.jsonl")
@@ -521,30 +700,55 @@ def main() -> None:
     p_scen.add_argument("-o", "--output", type=Path, default=Path("data/reports/scenario_10_15.csv"))
     p_scen.add_argument("--summary-out", type=Path, default=None)
 
+    for command in (p_sample, p_eval, p_scen):
+        command.add_argument("--sources", type=Path, default=Path("data/sources_spb.csv"), help="Реестр источников")
+
     args = cli.parse_args()
+    sources = load_sources(args.sources)
+
+    def _offers(path: Path) -> list[dict[str, Any]]:
+        offers, info = apply_sources(load_offers(path), sources)
+        print(
+            f"Реестр: URL не из реестра {len(info['unknown_urls'])}, "
+            f"строк без URL (только имя файла) {info['local_file_rows']}",
+            file=sys.stderr,
+        )
+        return offers
 
     if args.command == "sample":
-        offers = load_offers(args.input_file)
-        sample_rows, meta = build_etalon_sample(
-            offers,
-            min_rows=args.size,
-            min_conditional_share=args.cond_share,
-            only_mapped_operations=args.only_mapped,
-            seed=args.seed,
+        out: Path = args.out_dir
+        if (out / "etalon_blind.csv").exists() and not args.force:
+            cli.error(f"{out}/etalon_blind.csv уже есть; чтобы перезаписать разметку, добавьте --force")
+        offers = _offers(args.input_file)
+        blind, key, manifest = build_etalon_sample(
+            offers, min_rows=args.size, min_conditional_share=args.cond_share, seed=args.seed
         )
-        _write_csv(args.output, ETALON_FIELDNAMES, sample_rows)
-        print(f"Сохранено в {args.output}")
-        print(json.dumps(meta, ensure_ascii=False, indent=2))
+        manifest["input_sha256"] = hashlib.sha256(args.input_file.read_bytes()).hexdigest()
+        manifest["sources_sha256"] = hashlib.sha256(args.sources.read_bytes()).hexdigest()
+        # все страницы из реестра, включая те, где парсер ничего не нашёл
+        urls = [row["url"] for row in sources.values()]
+        if not any(o["url"].startswith("http") for o in offers):
+            urls = [o["url"] for o in offers]  # локальный прогон по HTML-файлам
+        recall = build_recall_pages(urls, pages=args.recall_pages, seed=args.seed)
+        _write_csv(out / "etalon_blind.csv", BLIND_FIELDNAMES, blind, ";")
+        _write_csv(out / "etalon_key.csv", list(key[0]), key, ";")
+        _write_csv(out / "etalon_recall.csv", list(recall[0]), recall, ";")
+        (out / "etalon_manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(json.dumps({k: v for k, v in manifest.items() if k != "vocab"}, ensure_ascii=False, indent=2))
 
     elif args.command == "evaluate":
-        report = evaluate_etalon_csv(args.checked_csv)
-        if args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        d: Path = args.dir
+        report = evaluate_etalon(d / "etalon_blind.csv", d / "etalon_key.csv", d / "etalon_manifest.json")
+        if args.offers:
+            report.update(evaluate_recall(d / "etalon_recall.csv", _offers(args.offers)))
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(report, ensure_ascii=False, indent=2))
 
     elif args.command == "scenario":
-        offers = load_offers(args.input_file)
+        offers = _offers(args.input_file)
         rows, summary = build_scenario_table(
             offers,
             operation_code=args.operation,
