@@ -106,7 +106,30 @@ uv run python -m unittest discover -s tests/database -v
 uv run python -m parser.extractor tests/parser/fixtures/injection_attack.html -o data/extracted/injection_test.extracted.json
 ```
 
-## Запуск пайплайна через PostgreSQL (`pipeline.cli`)
+## Запуск пайплайна через PostgreSQL (`pipeline`)
+
+### Весь пайплайн за 1 команду (`run-all`)
+
+```bash
+# С поиском сайтов через Tavily:
+uv run pipeline run-all \
+  --snapshot snap_1 \
+  --city moscow \
+  --query "ремонт ноутбуков замена термопасты москва прайс" \
+  --out data/exports
+
+# Или с импортом сайтов из CSV:
+uv run pipeline run-all \
+  --snapshot snap_1 \
+  --city moscow \
+  --csv results.csv \
+  --out data/exports
+
+# Если источники уже загружены в таблицу sources (плюс пробный лимит и diff со старым снимком):
+uv run pipeline run-all --snapshot snap_2 --limit 5 --diff-with snap_1 --diff-out data/reports/diff.json
+```
+
+### Пошаговый запуск
 
 Каждый этап читает необработанные записи из БД и сохраняет результат обратно (поддерживается перезапуск без дублей):
 
