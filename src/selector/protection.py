@@ -1,8 +1,13 @@
+import json
 import re
+from functools import lru_cache
+from pathlib import Path
 
 from html_rows import PRICE_PROPERTIES
 
 MAX_GROUP_CHARS = 1800
+SERVICE_TITLE_PROTECTION = 'распознанное название услуги'
+RULES_PATH = Path(__file__).resolve().parents[1] / 'parser' / 'rules' / 'v1.json'
 PRICE_PROTECTIONS = {
     "строка распознанного прайса",
     "явная цена / условие оплаты",
@@ -19,7 +24,16 @@ def has_price(text):
     return bool(MONEY.search(text) or FREE.search(text) or DISCOUNT.search(text) or PAYMENT.search(text))
 
 
-def protection_reason(kind, text, rows):
+@lru_cache(maxsize=1)
+def service_title_patterns():
+    operations = json.loads(RULES_PATH.read_text(encoding='utf-8'))['operations']
+    return tuple(
+        re.compile(f"{re.escape(operation['name'])}|{operation['service_title_pattern']}", re.I)
+        for operation in operations.values()
+    )
+
+
+def protection_reason(kind, text, rows, *, plain_text=''):
     """Вернуть первую подходящую причину защиты группы."""
     if kind == 'json':
         return 'структурированные JSON-данные'
@@ -36,6 +50,8 @@ def protection_reason(kind, text, rows):
         return 'атрибут цены'
     if len(text) > MAX_GROUP_CHARS:
         return 'длинная группа: сохраняем целиком'
+    if plain_text and any(pattern.fullmatch(plain_text) for pattern in service_title_patterns()):
+        return SERVICE_TITLE_PROTECTION
     return ''
 
 

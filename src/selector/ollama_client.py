@@ -2,6 +2,8 @@ import json
 import math
 from urllib.request import Request, urlopen
 
+from prompts import INSTRUCTION
+
 OLLAMA_URL = "http://localhost:11434/api/generate"
 CONTEXT_SIZE = 4096
 RESPONSE_TOKENS = 1
@@ -15,6 +17,7 @@ TIMEOUT = 180
 def ask(prompt, model, *, context_size=CONTEXT_SIZE):
     body = {
         'model': model,
+        'system': INSTRUCTION,
         'prompt': prompt,
         'stream': False,
         'think': False,

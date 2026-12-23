@@ -1,7 +1,7 @@
 import time
 
 from ollama_client import CONTEXT_SIZE, ask, score
-from prompts import build_prompt, local_id_map, single_prompt
+from prompts import INSTRUCTION, build_prompt, local_id_map, single_prompt
 from selection_report import save_report
 
 THRESHOLD = 0.5
@@ -12,6 +12,7 @@ def model_decision(probability, threshold):
 
 
 def classify(rows, batches, model, report, path=None, *, threshold=THRESHOLD, context_size=CONTEXT_SIZE):
+    report['system'] = INSTRUCTION
     probabilities = report['probabilities']
     for i, batch in enumerate(batches, 1):
         print(f'Пачка {i}/{len(batches)} ({len(batch)} групп)', flush=True)

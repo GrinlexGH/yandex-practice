@@ -61,7 +61,7 @@ def render_tree(rows, groups, include=None, *, report=False, id_map=None):
 def build_prompt(rows, groups, *, id_map=None):
     if id_map is None:
         id_map = local_id_map(groups)
-    return INSTRUCTION + '\n\nДерево страницы:\n' + render_tree(rows, groups, id_map=id_map)
+    return 'Дерево страницы:\n' + render_tree(rows, groups, id_map=id_map)
 
 
 def single_prompt(base, local):
@@ -72,7 +72,8 @@ def max_prompt_chars(rows, batch):
     id_map = local_id_map(batch)
     base = build_prompt(rows, batch, id_map=id_map)
     longest = max(id_map.values(), key=len)
-    return len(base) + len(single_prompt('', longest))
+    # Сохраняем прежний бюджет на инструкцию, разделитель и текст страницы.
+    return len(INSTRUCTION) + len('\n\n') + len(single_prompt(base, longest))
 
 
 def make_batches(rows, groups, size, batch_chars=BATCH_CHARS):

@@ -52,7 +52,7 @@ def price_tables(document):
 
 
 def group_text(node):
-    """Склеиваем inline-текст без искусственного разрыва числа и валюты."""
+    """Возвращаем текст группы и его представление для модели с атрибутами."""
     def visit(n):
         parts = [n.text or '']
         for child in n:
@@ -69,8 +69,10 @@ def group_text(node):
     if node.tag == 'tr':
         cells = [normalize(visit(c)) for c in node if c.tag in {'td', 'th'}]
         body = ' | '.join(cells) if cells else normalize(visit(node))
+        plain_text = ' | '.join(filter(None, cells)) if cells else body
     else:
         body = normalize(visit(node))
+        plain_text = body
     attributes = []
     seen = set()
     for n in node.iter():
@@ -85,7 +87,7 @@ def group_text(node):
             if k in {'title', 'alt', 'aria-label'} and val in body:
                 continue
             attributes.append(f'{k}={quote(val)}')
-    return ' '.join(([quote(body)] if body else []) + attributes)
+    return plain_text, ' '.join(([quote(body)] if body else []) + attributes)
 
 
 def make_groups(document, rows):
@@ -102,9 +104,9 @@ def make_groups(document, rows):
         for n in children[number]:
             yield from descendants(n)
 
-    def add(r, members, atomic, kind, value):
+    def add(r, members, atomic, kind, value, *, plain_text=''):
         assert members and not covered.intersection(members)
-        protection = protection_reason(kind, value, (by_number[n] for n in members))
+        protection = protection_reason(kind, value, (by_number[n] for n in members), plain_text=plain_text)
         groups.append(Group(f'G{len(groups)+1:04d}', r.number, tuple(members), atomic, kind, value, protection))
         covered.update(members)
 
@@ -150,11 +152,11 @@ def make_groups(document, rows):
             members = [x.number for x in subtree if x.removable]
             # Никогда не удаляем защищённые base/canonical через поддерево.
             if members and not any(x.payload and not x.removable for x in subtree):
-                value = group_text(n)
-                add(r, members, True, kind, value)
+                plain_text, value = group_text(n)
+                add(r, members, True, kind, value, plain_text=plain_text)
                 return
         if r.removable:
-            add(r, [number], False, 'element', r.payload)
+            add(r, [number], False, 'element', r.payload, plain_text=normalize(n.text))
         for child in children[number]:
             walk(child)
 

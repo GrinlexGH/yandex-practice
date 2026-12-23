@@ -1,6 +1,8 @@
 import json
 import math
 
+from protection import SERVICE_TITLE_PROTECTION
+
 
 def save_report(path, report):
     temp = path.with_suffix(path.suffix + '.tmp')
@@ -28,9 +30,16 @@ def validate_replay(report, source_hash, groups):
         raise ValueError('Нужен завершённый отчёт Selecter 9.0')
     if report.get('source_sha256') != source_hash:
         raise ValueError('Исходный HTML отличается от файла, использованного при классификации')
-    # Сравниваем и текст, и границы, и защиту, а не только ID.
-    if report.get('groups') != json.loads(json.dumps([vars(g) for g in groups], ensure_ascii=False)):
+    previous_groups = report.get('groups')
+    current_groups = json.loads(json.dumps([vars(g) for g in groups], ensure_ascii=False))
+    if not isinstance(previous_groups, list) or len(previous_groups) != len(current_groups):
         raise ValueError('Группы исходного HTML не совпадают с отчётом')
+    for previous, current in zip(previous_groups, current_groups):
+        # Старые оценки применимы, если изменилась только новая защита услуги.
+        if current['protection'] == SERVICE_TITLE_PROTECTION and previous == {**current, 'protection': ''}:
+            continue
+        if previous != current:
+            raise ValueError('Группы исходного HTML не совпадают с отчётом')
     probabilities = report.get('probabilities', {})
     if set(probabilities) != {g.id for g in groups}:
         raise ValueError('Отчёт не содержит вероятности всех групп')

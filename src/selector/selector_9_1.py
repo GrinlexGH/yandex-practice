@@ -23,6 +23,7 @@ from ollama_client import (
 )
 from prompts import (
     BATCH_CHARS,
+    INSTRUCTION,
     build_prompt,
     local_id_map,
     make_batches,
@@ -69,6 +70,7 @@ def finish(document, rows, groups, report, source, output, report_path, threshol
     report['settings']['threshold'] = threshold
     report.update(
         status='complete',
+        groups=[vars(g) for g in groups],
         model_decisions=model_decisions,
         decisions=final_decisions,
         remove_groups=[group.id for group in rejected],
@@ -79,6 +81,8 @@ def finish(document, rows, groups, report, source, output, report_path, threshol
     requests = report['requests']
     stats = report['stats']
     stats.update(
+        protected=sum(bool(group.protection) for group in groups),
+        protection_reasons=dict(Counter(group.protection for group in groups if group.protection)),
         removed_groups=len(rejected),
         kept_groups=len(groups) - len(rejected),
         protection_overrides=sum(
@@ -250,6 +254,7 @@ def main():
                       'requests': [], 'probabilities': {}}
             print(json.dumps(stats, ensure_ascii=False, indent=2), flush=True)
             if args.dry_run:
+                report['system'] = INSTRUCTION
                 for i, batch in enumerate(batches, 1):
                     base = build_prompt(rows, batch)
                     id_map = local_id_map(batch)
