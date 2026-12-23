@@ -1,4 +1,4 @@
-﻿company_group,company_name,url,source_platform,discovery_type,search_query,source_kind,city
+company_group,company_name,url,source_platform,discovery_type,search_query,source_kind,city
 РАН Компьютер,РАН Компьютер,https://run-computer.clients.site/service/zamena-akkumulyatora-noutbuka-staraya-derevnya/TYCOON_79010499031,Zoon,catalog,,company_site,Санкт-Петербург
 Компздоров,Компздоров,https://xn--b1adilkldafn.xn--p1ai/chistka-noutbukov-spb/,2ГИС,catalog,Ремонт ноутбуков,company_site,Санкт-Петербург
 ДИКОМ сервис,ДИКОМ сервис,https://dicom.spb.ru/serv/remont-noutbukov/zamena-termopasty/,2ГИС,catalog,,company_site,Санкт-Петербург
@@ -78,6 +78,12 @@ spb.iceberg.ru,spb.iceberg.ru,https://spb.iceberg.ru/remont-noutbukov/stanciya-p
 Ресурс сервис,Ресурс сервис,https://2gis.ru/spb/firm/5348552839882163/tab/prices,2ГИС,catalog,,catalog_card,Санкт-Петербург
 Ремонт вашей техники,Ремонт вашей техники,https://2gis.ru/spb/firm/70000001021888311/tab/prices,2ГИС,catalog,,catalog_card,Санкт-Петербург
 Mobilux,Mobilux,https://2gis.ru/spb/firm/70000001081668719/tab/prices,2ГИС,catalog,,catalog_card,Санкт-Петербург
+Pedant,Pedant.ru (Zoon),https://zoon.ru/spb/repair/tsentr_po_remontu_smartfonov_planshetov_noutbukov_servis_pedantru_na_parashyutnoj_ulitse/price,Zoon,catalog,,catalog_card,Санкт-Петербург
+re-center,Re-Center (Zoon),https://zoon.ru/spb/repair/servisnyj_tsentr_re-center_na_bassejnoj_ulitse_12l,Zoon,catalog,,catalog_card,Санкт-Петербург
+Мастерская Игоря Любимова,Мастерская Игоря Любимова (Zoon),https://zoon.ru/spb/repair/kompyuternaya_masterskaya_igorya_lyubimova_na_tavricheskoj_ulitse,Zoon,catalog,,catalog_card,Санкт-Петербург
+Pedant,Pedant.ru (Zoon),https://zoon.ru/spb/repair/tsentr_po_remontu_smartfonov_planshetov_noutbukov_servis_pedantru_na_prospekte_lenina,Zoon,catalog,,catalog_card,Санкт-Петербург
+Cool-stir,Cool-stir (Zoon),https://zoon.ru/spb/repair/servisnyj_tsentr_cool-stir_na_zhdanovskoj_ulitse,Zoon,catalog,,catalog_card,Санкт-Петербург
+Дилакси,Дилакси (2ГИС),https://2gis.ru/spb/firm/5348553838512422/tab/prices,2ГИС,catalog,,catalog_card,Санкт-Петербург
 Pedant,Pedant.ru (Zoon),https://zoon.ru/spb/repair/tsentr_po_remontu_smartfonov_planshetov_noutbukov_servis_pedantru_na_parashyutnoj_ulitse/price,Zoon,catalog,,catalog_card,Санкт-Петербург
 re-center,Re-Center (Zoon),https://zoon.ru/spb/repair/servisnyj_tsentr_re-center_na_bassejnoj_ulitse_12l,Zoon,catalog,,catalog_card,Санкт-Петербург
 Мастерская Игоря Любимова,Мастерская Игоря Любимова (Zoon),https://zoon.ru/spb/repair/kompyuternaya_masterskaya_igorya_lyubimova_na_tavricheskoj_ulitse,Zoon,catalog,,catalog_card,Санкт-Петербург
