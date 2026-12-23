@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,17 @@ def _offer_identity(offer: dict[str, Any]) -> tuple[str, str]:
     source = str(offer.get("source_url") or offer.get("source_file") or "unknown")
     raw_op = str(offer.get("raw_operation") or "").strip().casefold()
     return (source, raw_op)
+
+
+def _index_offers(offers: list[dict[str, Any]]) -> dict[tuple[str, str, int], dict[str, Any]]:
+    """Нумерует одноимённые услуги одной страницы, чтобы они не затирали друг друга."""
+    seen: Counter[tuple[str, str]] = Counter()
+    indexed: dict[tuple[str, str, int], dict[str, Any]] = {}
+    for offer in sorted(offers, key=lambda o: json.dumps([o.get(f) for f in COMPARED_FIELDS])):
+        identity = _offer_identity(offer)
+        indexed[(*identity, seen[identity])] = offer
+        seen[identity] += 1
+    return indexed
 
 
 def _offer_group_label(offer: dict[str, Any]) -> str:
@@ -59,8 +71,8 @@ def diff_snapshots(
     """Сравнивает два снимка и возвращает new, changed, removed, unavailable и затронутые группы."""
     unavailable = unavailable_sources or set()
 
-    prev_map = {_offer_identity(o): o for o in prev_offers}
-    curr_map = {_offer_identity(o): o for o in curr_offers}
+    prev_map = _index_offers(prev_offers)
+    curr_map = _index_offers(curr_offers)
 
     new_items: list[dict[str, Any]] = []
     changed_items: list[dict[str, Any]] = []
