@@ -712,3 +712,134 @@ def compare_snapshots(
         )
 
     return result
+
+
+def run_full_pipeline(
+    repo: DatabaseRepository,
+    *,
+    snapshot_name: str,
+    description: str | None = None,
+    city: str | None = None,
+    queries: list[str] | None = None,
+    csv_path: Path | None = None,
+    tavily_pages: int = 3,
+    keep_undated: bool = True,
+    fetch_pause_sec: float = 1.0,
+    fetch_timeout_sec: float = 20.0,
+    selector_version: str = "v9",
+    selector_model: str | None = None,
+    selector_batch_size: int = 1,
+    selector_threshold: float = 0.5,
+    selector_pause_sec: float = 0.0,
+    extract_model: str = DEFAULT_MODEL,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    extract_pause_sec: float = 0.0,
+    rules_path: Path = DEFAULT_RULES_PATH,
+    chunk_size: int = 50,
+    replace_existing: bool = True,
+    limit: int | None = None,
+    output_dir: Path | None = None,
+    diff_with_snapshot_id: int | None = None,
+    diff_output_path: Path | None = None,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Запускает полный сквозной цикл пайплайна для одного снимка за один вызов."""
+    started = time.perf_counter()
+    snapshot = repo.create_snapshot(snapshot_name, description)
+    repo.conn.commit()
+    snapshot_id = int(snapshot["id"])
+
+    summary: dict[str, Any] = {
+        "snapshot": snapshot,
+        "discover": [],
+    }
+
+    try:
+        if csv_path is not None:
+            if not city:
+                raise ValueError("Для --csv нужно указать --city.")
+            summary["discover"].append(
+                import_sources_from_csv(repo, csv_path, city=city)
+            )
+            repo.conn.commit()
+
+        for query in queries or []:
+            if not city:
+                raise ValueError("Для --query нужно указать --city.")
+            summary["discover"].append(
+                import_sources_from_tavily(
+                    repo,
+                    query=query,
+                    city=city,
+                    pages=tavily_pages,
+                    keep_undated=keep_undated,
+                )
+            )
+            repo.conn.commit()
+
+        summary["fetch"] = fetch_pending_raw_pages(
+            repo,
+            snapshot_id=snapshot_id,
+            city=city,
+            pause_sec=fetch_pause_sec,
+            timeout_sec=fetch_timeout_sec,
+            limit=limit,
+            verbose=verbose,
+        )
+        summary["select"] = select_pending_raw_pages(
+            repo,
+            snapshot_id=snapshot_id,
+            selector_version=selector_version,
+            model=selector_model,
+            batch_size=selector_batch_size,
+            threshold=selector_threshold,
+            pause_sec=selector_pause_sec,
+            limit=limit,
+            verbose=verbose,
+        )
+        summary["extract"] = extract_pending_pages(
+            repo,
+            snapshot_id=snapshot_id,
+            model=extract_model,
+            ollama_url=ollama_url,
+            pause_sec=extract_pause_sec,
+            limit=limit,
+            verbose=verbose,
+        )
+        normalize_result = normalize_snapshot_offers(
+            repo,
+            snapshot_id=snapshot_id,
+            rules_path=rules_path,
+            chunk_size=chunk_size,
+            replace_existing=replace_existing,
+        )
+        summary["normalize"] = normalize_result
+
+        finished = repo.finish_snapshot(snapshot_id, status="completed")
+        repo.conn.commit()
+        if finished is not None:
+            summary["snapshot"] = finished
+
+        rule_version = normalize_result["rule_version"]
+        summary["analyze"] = build_snapshot_analytics(
+            repo,
+            snapshot_id=snapshot_id,
+            rule_version=rule_version,
+            output_dir=output_dir,
+        )
+
+        if diff_with_snapshot_id is not None:
+            summary["diff"] = compare_snapshots(
+                repo,
+                old_snapshot_id=diff_with_snapshot_id,
+                new_snapshot_id=snapshot_id,
+                rule_version=rule_version,
+                output_path=diff_output_path,
+            )
+    except Exception:
+        repo.finish_snapshot(snapshot_id, status="failed")
+        repo.conn.commit()
+        raise
+
+    summary["total_elapsed_sec"] = round(time.perf_counter() - started, 3)
+    return summary

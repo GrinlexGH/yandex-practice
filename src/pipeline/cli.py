@@ -19,6 +19,7 @@ from pipeline.stages import (
     import_sources_from_csv,
     import_sources_from_tavily,
     normalize_snapshot_offers,
+    run_full_pipeline,
     select_pending_raw_pages,
 )
 
@@ -116,6 +117,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_d.add_argument("--rule-version", default="v1")
     p_d.add_argument("-o", "--output", type=Path, default=None)
 
+    # run-all
+    p_all = sub.add_parser(
+        "run-all",
+        help="Полный прогон всех этапов за 1 команду (snapshot → discover → fetch → select → extract → normalize → analyze)",
+    )
+    p_all.add_argument("--snapshot", required=True, help="Имя снимка, например snap_1")
+    p_all.add_argument("--description", default=None, help="Описание снимка")
+    p_all.add_argument("--city", default=None, help="Город (обязателен при --query / --csv)")
+    p_all.add_argument(
+        "--query",
+        action="append",
+        dest="queries",
+        default=None,
+        help="Поисковый запрос Tavily (можно указать несколько раз)",
+    )
+    p_all.add_argument("--csv", type=Path, default=None, help="Импорт сайтов из CSV перед fetch")
+    p_all.add_argument("-p", "--pages", type=int, default=3, help="Страниц Tavily на запрос")
+    p_all.add_argument("--keep-undated", action=argparse.BooleanOptionalAction, default=True)
+    p_all.add_argument("--fetch-pause", type=float, default=1.0)
+    p_all.add_argument("--fetch-timeout", type=float, default=20.0)
+    p_all.add_argument("--selector-version", default="v9")
+    p_all.add_argument("--selector-model", default=None)
+    p_all.add_argument("--batch-size", type=int, default=1)
+    p_all.add_argument("--threshold", type=float, default=0.5)
+    p_all.add_argument("--selector-pause", type=float, default=0.0)
+    p_all.add_argument("--extract-model", default=DEFAULT_MODEL)
+    p_all.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL)
+    p_all.add_argument("--extract-pause", type=float, default=0.0)
+    p_all.add_argument("--rules", type=Path, default=DEFAULT_RULES_PATH)
+    p_all.add_argument("--chunk-size", type=int, default=50)
+    p_all.add_argument("--no-replace", action="store_true")
+    p_all.add_argument("--limit", type=int, default=None, help="Лимит сайтов для пробного прогона")
+    p_all.add_argument("--out", type=Path, default=Path("data/exports"), help="Папка для аналитики и CSV offers")
+    p_all.add_argument("--diff-with", default=None, help="Имя или ID предыдущего снимка для diff")
+    p_all.add_argument("--diff-out", type=Path, default=None, help="Путь для сохранения JSON diff")
+
     return parser
 
 
@@ -208,6 +245,35 @@ def main(argv: list[str] | None = None) -> None:
                 new_snapshot_id=new_id,
                 rule_version=args.rule_version,
                 output_path=args.output,
+            )
+        elif args.command == "run-all":
+            diff_old_id = _resolve_snapshot_id(repo, args.diff_with) if args.diff_with else None
+            result = run_full_pipeline(
+                repo,
+                snapshot_name=args.snapshot,
+                description=args.description,
+                city=args.city,
+                queries=args.queries,
+                csv_path=args.csv,
+                tavily_pages=args.pages,
+                keep_undated=args.keep_undated,
+                fetch_pause_sec=args.fetch_pause,
+                fetch_timeout_sec=args.fetch_timeout,
+                selector_version=args.selector_version,
+                selector_model=args.selector_model,
+                selector_batch_size=args.batch_size,
+                selector_threshold=args.threshold,
+                selector_pause_sec=args.selector_pause,
+                extract_model=args.extract_model,
+                ollama_url=args.ollama_url,
+                extract_pause_sec=args.extract_pause,
+                rules_path=args.rules,
+                chunk_size=args.chunk_size,
+                replace_existing=not args.no_replace,
+                limit=args.limit,
+                output_dir=args.out,
+                diff_with_snapshot_id=diff_old_id,
+                diff_output_path=args.diff_out,
             )
         else:
             raise SystemExit(f"Неизвестная команда: {args.command}")
