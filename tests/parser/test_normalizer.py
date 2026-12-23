@@ -269,6 +269,64 @@ class TestNormalizer(unittest.TestCase):
         self.assertEqual(by_raw["Установка Windows"]["price_type"], "from")
         self.assertEqual(by_raw["Установка Windows"]["price_min"], 350.0)
 
+    def test_v2_rules_fix_bios_composites_desktop_and_condition_filters(self) -> None:
+        from pathlib import Path
+
+        v2_path = Path(__file__).resolve().parents[2] / "src" / "parser" / "rules" / "v2.json"
+        payload = {
+            "llm_model": "qwen3.5:4b-q4_K_M",
+            "source_url": "https://example-spb.ru/prices",
+            "page_currency": "RUB",
+            "page_conditions": {
+                "pricing_note": "Цены указаны без учета стоимости запчастей.",
+                "parts_note": "unknown",
+                "callout_note": "Бесплатно с городских и мобильных",
+                "diagnostics_note": "Диагностика бесплатно при ремонте, при отказе 1000 руб.",
+                "disassembly_note": "unknown",
+                "min_order_note": "Ремонт от 150 руб.",
+                "surcharges_note": "Скидка 10% при онлайн-заказе",
+            },
+            "items": [
+                {"service_raw": "Замена батарейки BIOS", "price_raw": "от 890 ₽", "unit_raw": "за услугу"},
+                {"service_raw": "Чистка системы охлаждения и замена термопасты", "price_raw": "1500 ₽"},
+                {"service_raw": "Внутренняя чистка + замена термопасты", "price_raw": "от 2490 ₽"},
+                {"service_raw": "Апгрейд SSD и оперативной памяти", "price_raw": "от 1200 ₽"},
+                {"service_raw": "Чистка компьютера от пыли", "price_raw": "от 850 ₽"},
+                {"service_raw": "Чистка ноутбука от пыли", "price_raw": "от 200 ₽"},
+                {
+                    "service_raw": "Установка/переустановка операционной системы семейства Windows",
+                    "price_raw": "1000 руб.",
+                },
+            ],
+        }
+        offers = normalize_extracted_payload(payload, rules_path=v2_path)
+        by_raw = {o["raw_operation"]: o for o in offers}
+
+        self.assertIsNone(by_raw["Замена батарейки BIOS"]["operation_code"])
+        self.assertIsNone(by_raw["Чистка системы охлаждения и замена термопасты"]["operation_code"])
+        self.assertIsNone(by_raw["Внутренняя чистка + замена термопасты"]["operation_code"])
+        self.assertIsNone(by_raw["Апгрейд SSD и оперативной памяти"]["operation_code"])
+        # Раздел ПК отделён, потому что на этой же странице есть ноутбучная чистка
+        self.assertIsNone(by_raw["Чистка компьютера от пыли"]["operation_code"])
+        self.assertEqual(by_raw["Чистка ноутбука от пыли"]["operation_code"], "dust_cleaning")
+        # Широкое окно для Windows
+        self.assertEqual(
+            by_raw["Установка/переустановка операционной системы семейства Windows"]["operation_code"],
+            "windows_installation",
+        )
+        # Программная услуга не наследует аппаратные запчасти, а чистка наследует work_only
+        self.assertEqual(by_raw["Чистка ноутбука от пыли"]["work_scope"], "work_only")
+        self.assertEqual(
+            by_raw["Установка/переустановка операционной системы семейства Windows"]["work_scope"],
+            "unknown",
+        )
+        # Фильтры мусорных заметок отрезали скидку/телефон/баннер и пробросили zero_condition
+        clean_conds = by_raw["Чистка ноутбука от пыли"]["conditions"]
+        self.assertEqual(clean_conds["callout"], "unknown")
+        self.assertEqual(clean_conds["min_order"], "unknown")
+        self.assertEqual(clean_conds["surcharges"], "unknown")
+        self.assertNotEqual(clean_conds["zero_condition"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

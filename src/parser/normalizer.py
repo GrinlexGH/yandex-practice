@@ -88,17 +88,40 @@ def _is_non_laptop_device(service_norm: str, rules: dict[str, Any]) -> bool:
 def _match_operation(service_norm: str, rules: dict[str, Any]) -> str | None:
     if _is_pure_part(service_norm, rules) or _is_non_laptop_device(service_norm, rules):
         return None
+    matched: list[str] = []
     for op_code, op_cfg in rules["operations"].items():
+        excl = op_cfg.get("exclude_patterns", [])
+        if excl and _matches_any(service_norm, excl):
+            continue
         if _matches_any(service_norm, op_cfg["patterns"]):
-            return op_code
-    return None
+            matched.append(op_code)
+    if not matched:
+        return None
+    if rules.get("reject_composite_operations") and len(matched) > 1:
+        return None
+    return matched[0]
 
 
-def _classify_unit(unit_raw: str, service_norm: str, rules: dict[str, Any]) -> str:
-    combined = f"{_norm_text(unit_raw)} {service_norm}".strip()
-    for unit_code in ("per_hour", "per_item", "per_service"):
-        if _matches_any(combined, rules["unit_patterns"][unit_code]):
+def _classify_unit(
+    unit_raw: str,
+    service_norm: str,
+    price_raw: str | None,
+    evidence_quote: str,
+    rules: dict[str, Any],
+) -> str:
+    price_norm = _norm_text(price_raw)
+    unit_norm = _norm_text(unit_raw)
+    combined_non_service = f"{unit_norm} {service_norm} {price_norm}".strip()
+    for unit_code in ("per_hour", "per_item"):
+        if _matches_any(combined_non_service, rules["unit_patterns"][unit_code]):
             return unit_code
+    if rules.get("require_explicit_per_service"):
+        grounded_text = f"{service_norm} {price_norm} {_norm_text(evidence_quote)}".strip()
+        if _matches_any(grounded_text, rules["unit_patterns"]["per_service"]):
+            return "per_service"
+        return "unknown"
+    if _matches_any(combined_non_service, rules["unit_patterns"]["per_service"]):
+        return "per_service"
     return "unknown"
 
 
@@ -106,6 +129,8 @@ def _classify_scope(
     service_norm: str,
     condition_norm: str,
     parts_note_norm: str,
+    pricing_note_norm: str,
+    operation_code: str | None,
     rules: dict[str, Any],
 ) -> tuple[str, str]:
     """Возвращает (work_scope, parts_condition)."""
@@ -120,11 +145,16 @@ def _classify_scope(
     if _matches_any(item_text, rules["scope_patterns"]["with_parts"]):
         return "with_parts", "included"
 
-    # Если в самой строке нет указания, проверяем общую заметку страницы о деталях
-    if _is_known(parts_note_norm):
-        if _matches_any(parts_note_norm, rules["scope_patterns"]["work_only"]):
+    # Программные услуги (Windows) не наследуют общую оговорку про аппаратные запчасти/комплектующие
+    if operation_code in set(rules.get("software_operations", [])):
+        return "unknown", "unknown"
+
+    # Если в самой строке нет указания, проверяем общую заметку страницы о деталях (и pricing_note)
+    page_parts_text = " ".join(t for t in (parts_note_norm, pricing_note_norm) if _is_known(t))
+    if page_parts_text:
+        if _matches_any(page_parts_text, rules["scope_patterns"]["work_only"]):
             return "work_only", "excluded"
-        if _matches_any(parts_note_norm, rules["scope_patterns"]["with_parts"]):
+        if _matches_any(page_parts_text, rules["scope_patterns"]["with_parts"]):
             return "with_parts", "included"
 
     return "unknown", "unknown"
@@ -209,7 +239,18 @@ def _classify_price(
     return "exact", first_num, first_num, "unknown"
 
 
+def _accept_page_note(note_key: str, note_val: str | None, rules: dict[str, Any]) -> bool:
+    if not _is_known(note_val):
+        return False
+    filters = rules.get("page_condition_filters", {})
+    pats = filters.get(note_key)
+    if not pats:
+        return True
+    return _matches_any(_norm_text(note_val), pats)
+
+
 def _build_conditions(
+    service_norm: str,
     condition_raw: str,
     parts_condition: str,
     zero_condition: str,
@@ -220,24 +261,34 @@ def _build_conditions(
     conds["parts"] = parts_condition
     conds["zero_condition"] = zero_condition
 
-    if _is_known(page_conditions.get("callout_note")):
+    if _accept_page_note("callout_note", page_conditions.get("callout_note"), rules):
         conds["callout"] = page_conditions["callout_note"]
-    if _is_known(page_conditions.get("diagnostics_note")):
+    if _accept_page_note("diagnostics_note", page_conditions.get("diagnostics_note"), rules):
         conds["diagnostics"] = page_conditions["diagnostics_note"]
-    if _is_known(page_conditions.get("disassembly_note")):
+    if _accept_page_note("disassembly_note", page_conditions.get("disassembly_note"), rules):
         conds["disassembly"] = page_conditions["disassembly_note"]
-    if _is_known(page_conditions.get("min_order_note")):
+    if _accept_page_note("min_order_note", page_conditions.get("min_order_note"), rules):
         conds["min_order"] = page_conditions["min_order_note"]
-    if _is_known(page_conditions.get("surcharges_note")):
+    if _accept_page_note("surcharges_note", page_conditions.get("surcharges_note"), rules):
         conds["surcharges"] = page_conditions["surcharges_note"]
 
+    # Распространяем условие бесплатной диагностики/выезда на все строки прайса страницы
+    if conds["zero_condition"] == "unknown" and rules.get("propagate_page_zero_condition"):
+        zm = rules["price_patterns"]["zero_conditional_markers"]
+        for note_key in ("diagnostics_note", "callout_note"):
+            note_val = page_conditions.get(note_key)
+            if _is_known(note_val) and _matches_any(_norm_text(note_val), zm):
+                conds["zero_condition"] = str(note_val)
+                break
+
     cond_norm = _norm_text(condition_raw)
+    combined_disasm = f"{service_norm} {cond_norm}".strip()
     cp = rules["condition_patterns"]
 
-    if conds["disassembly"] == "unknown" and _is_known(cond_norm):
-        if _matches_any(cond_norm, cp["disassembly_included"]):
+    if conds["disassembly"] == "unknown" and _is_known(combined_disasm):
+        if _matches_any(combined_disasm, cp["disassembly_included"]):
             conds["disassembly"] = "included"
-        elif _matches_any(cond_norm, cp["disassembly_excluded"]):
+        elif _matches_any(combined_disasm, cp["disassembly_excluded"]):
             conds["disassembly"] = "excluded"
 
     if conds["min_order"] == "unknown" and _is_known(cond_norm):
@@ -326,6 +377,23 @@ def normalize_extracted_payload(
     llm_model = doc.get("llm_model")
     parsed_at = datetime.now(UTC).isoformat()
 
+    source_url = doc.get("source_url") or ""
+    is_excluded_url = bool(
+        source_url and _matches_any(source_url, active_rules.get("excluded_url_patterns", []))
+    )
+    if is_excluded_url:
+        page_conditions = default_page_conditions()
+
+    # Предвычисляем, по каким операциям на странице есть явные ноутбучные строки (чтобы отделять раздел ПК)
+    laptop_ops_on_page: set[str] = set()
+    if active_rules.get("exclude_desktop_when_page_has_laptop") and not is_excluded_url:
+        for raw_item in doc["items"]:
+            sn = _norm_text(raw_item.get("service_raw") or raw_item.get("service"))
+            if sn and re.search(r"\b(?:ноутбук\w*|ультрабук\w*|нетбук\w*|macbook|макбук\w*)\b", sn):
+                op = _match_operation(sn, active_rules)
+                if op:
+                    laptop_ops_on_page.add(op)
+
     offers: list[dict[str, Any]] = []
     seen_page_items: dict[tuple[str, str | None], int] = {}
 
@@ -342,19 +410,29 @@ def normalize_extracted_payload(
         service_norm = _norm_text(service_raw)
         condition_norm = _norm_text(condition_raw)
         parts_note_norm = _norm_text(page_conditions.get("parts_note"))
+        pricing_note_norm = _norm_text(page_conditions.get("pricing_note"))
 
         is_part = _is_pure_part(service_norm, active_rules)
         is_non_laptop = _is_non_laptop_device(service_norm, active_rules)
-        operation_code = _match_operation(service_norm, active_rules)
-        unit = _classify_unit(unit_raw, service_norm, active_rules)
+        operation_code = None if is_excluded_url else _match_operation(service_norm, active_rules)
+        if (
+            operation_code is not None
+            and operation_code in laptop_ops_on_page
+            and re.search(r"\b(?:компьютер\w*|пк)\b", service_norm)
+            and not re.search(r"\b(?:ноутбук\w*|ультрабук\w*|нетбук\w*|macbook|макбук\w*)\b", service_norm)
+        ):
+            operation_code = None
+            is_non_laptop = True
+
+        unit = _classify_unit(unit_raw, service_norm, price_raw, evidence_quote, active_rules)
         work_scope, parts_cond = _classify_scope(
-            service_norm, condition_norm, parts_note_norm, active_rules
+            service_norm, condition_norm, parts_note_norm, pricing_note_norm, operation_code, active_rules
         )
         price_type, price_min, price_max, zero_cond = _classify_price(
             price_raw, condition_norm, service_norm, page_conditions, active_rules
         )
         conditions = _build_conditions(
-            condition_raw, parts_cond, zero_cond, page_conditions, active_rules
+            service_norm, condition_raw, parts_cond, zero_cond, page_conditions, active_rules
         )
         currency = _normalize_currency(price_raw, page_currency)
 

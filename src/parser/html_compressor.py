@@ -31,14 +31,20 @@ SKIP_TAGS = frozenset(
         "textarea",
         "button",
         "iframe",
-        "nav",
         "footer",
         "template",
         "picture",
         "source",
         "audio",
         "video",
+        "del",
+        "s",
     }
+)
+
+PRICE_NAV_HINT_RE = re.compile(
+    r"(?:price|prajs|service|uslug|tariff|dropdown|accordion|catalog|offer)",
+    re.IGNORECASE,
 )
 
 HEADING_PREFIX = {
@@ -205,11 +211,12 @@ class _UniversalHTMLCompressor(HTMLParser):
             or "hidden" in attr_map
             or _has_hidden_style(attr_map.get("style", ""))
         )
-        if (
-            tag in SKIP_TAGS
-            or attr_map.get("role", "").lower() == "navigation"
-            or is_hidden
-        ):
+        is_nav_skip = (
+            (tag == "nav" or attr_map.get("role", "").lower() == "navigation")
+            and not PRICE_NAV_HINT_RE.search(attr_map.get("class", ""))
+            and not PRICE_NAV_HINT_RE.search(attr_map.get("id", ""))
+        )
+        if tag in SKIP_TAGS or is_nav_skip or is_hidden:
             if is_hidden:
                 self.sanitized_hidden_blocks += 1
             if tag not in VOID_TAGS:

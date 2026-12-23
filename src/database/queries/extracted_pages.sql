@@ -61,3 +61,25 @@ LIMIT %(limit)s;
 SELECT count(*) AS total
 FROM extracted_pages
 WHERE snapshot_id = %(snapshot_id)s;
+
+-- name: get_cached_extracted_page
+SELECT
+    id,
+    raw_page_id,
+    source_id,
+    snapshot_id,
+    parser_version,
+    schema_version,
+    llm_model,
+    content_hash,
+    page_currency,
+    page_conditions,
+    items,
+    extracted_at
+FROM extracted_pages
+WHERE source_id = %(source_id)s
+  AND content_hash = %(content_hash)s
+  AND parser_version = %(parser_version)s
+  AND llm_model = %(llm_model)s
+ORDER BY extracted_at DESC
+LIMIT 1;

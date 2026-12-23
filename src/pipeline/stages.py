@@ -13,14 +13,14 @@
 from __future__ import annotations
 
 import csv
-from decimal import Decimal
 import hashlib
 import json
 import os
-from pathlib import Path
 import tempfile
 import time
 import tracemalloc
+from decimal import Decimal
+from pathlib import Path
 from typing import Any
 from urllib.error import URLError
 from urllib.parse import urlparse
@@ -35,9 +35,14 @@ from parser.extractor import (
     compute_content_hash,
     extract_from_html,
 )
-from parser.normalizer import DEFAULT_RULES_PATH, load_rules, normalize_extracted_payload
+from parser.normalizer import (
+    DEFAULT_RULES_PATH,
+    load_rules,
+    normalize_extracted_payload,
+)
 from parser.schemas import EXTRACTION_SCHEMA_VERSION, PARSER_VERSION
-from sites_searcher.tavily_search_table import SearchError, search as tavily_search
+from sites_searcher.tavily_search_table import SearchError
+from sites_searcher.tavily_search_table import search as tavily_search
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -55,7 +60,7 @@ def _json_default(obj: Any) -> Any:
 
 def _company_name_from_url(url: str) -> str:
     host = (urlparse(url).hostname or url).lower()
-    return host[4:] if host.startswith("www.") else host
+    return host.removeprefix("www.")
 
 
 def import_sources_from_tavily(
@@ -75,7 +80,7 @@ def import_sources_from_tavily(
         raise RuntimeError("Не задан TAVILY_API_KEY (в окружении или через аргумент api_key).")
 
     try:
-        rows = tavily_search(query, pages, key, keep_undated)
+        outcome = tavily_search(query, key, pages=pages, keep_undated=keep_undated)
     except SearchError as exc:
         repo.insert_scrape_error(
             url=f"tavily://search?q={query}",
@@ -84,12 +89,13 @@ def import_sources_from_tavily(
         )
         raise
 
+    rows = outcome.rows
     saved = 0
     for row in rows:
-        url = (row.get("URL") or "").strip()
+        url = (row.url or "").strip()
         if not url:
             continue
-        title = (row.get("Название сайта") or "").strip() or _company_name_from_url(url)
+        title = (row.title or "").strip() or _company_name_from_url(url)
         repo.upsert_source(
             company_name=title,
             city=city,
@@ -173,6 +179,11 @@ def fetch_pending_raw_pages(
         try:
             resp = requests.get(url, headers=headers, timeout=timeout_sec)
             http_status = resp.status_code
+            # Защита от mojibake: requests ставит ISO-8859-1 если сервер не прислал charset
+            if (
+                not resp.encoding or resp.encoding.lower() in ("iso-8859-1", "latin-1", "latin1")
+            ) and resp.apparent_encoding:
+                resp.encoding = resp.apparent_encoding
             if resp.ok and resp.text.strip():
                 raw_html = resp.text
                 repo.upsert_raw_page(
@@ -242,10 +253,16 @@ def _select_html_with_selector9(
     num_ctx: int = 4096,
     threshold: float = 0.5,
 ) -> tuple[str, dict[str, Any]]:
-    """Запускает selector9 на строке HTML и возвращает (selected_html, selector_meta)."""
+    """Запускает selector_9_1 на строке HTML и возвращает (selected_html, selector_meta)."""
+    import sys
     from collections import Counter
+
     from lxml import html as lxml_html
-    from selector import selector9 as s9
+
+    selector_dir = str(Path(__file__).resolve().parent.parent / "selector")
+    if selector_dir not in sys.path:
+        sys.path.insert(0, selector_dir)
+    from selector import selector_9_1 as s9
 
     active_model = model or s9.MODEL
     source_hash = hashlib.sha256(raw_html.encode("utf-8")).hexdigest()
@@ -253,17 +270,18 @@ def _select_html_with_selector9(
     technical = s9.clean_technical(document)
     rows = s9.prepare_rows(document)
     groups = s9.make_groups(document, rows)
-    batches = list(s9.make_batches(rows, groups, batch_size, batch_chars))
     protected = {g.id: g.protection for g in groups if g.protection}
+    unprotected_groups = [g for g in groups if not g.protection]
+    batches = list(s9.make_batches(rows, unprotected_groups, batch_size, batch_chars))
 
     stats = {
         "technical_removed": technical,
         "original_candidates": sum(r.removable for r in rows),
         "groups": len(groups),
         "protected": len(protected),
-        "to_model": len(groups),
+        "to_model": len(unprotected_groups),
         "planned_batches": len(batches),
-        "planned_requests": len(groups),
+        "planned_requests": len(unprotected_groups),
         "planned_batch_sizes": dict(sorted(Counter(map(len, batches)).items())),
         "max_planned_prompt_chars": max((s9.max_prompt_chars(rows, b) for b in batches), default=0),
         "group_kinds": dict(Counter(g.kind for g in groups)),
@@ -296,7 +314,17 @@ def _select_html_with_selector9(
         "groups": [vars(g) for g in groups],
         "disabled_protection": {},
         "requests": [],
-        "probabilities": {},
+        "probabilities": {
+            gid: {
+                "logprob_0": None,
+                "logprob_1": None,
+                "p_keep": 1.0,
+                "score_status": "protected",
+                "model_decision": True,
+                "final_decision": True,
+            }
+            for gid in protected
+        },
     }
 
     with tempfile.TemporaryDirectory(prefix="selector9_") as tmp:
@@ -367,7 +395,7 @@ def select_pending_raw_pages(
                 selector_meta=meta,
             )
             processed += 1
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
             repo.insert_scrape_error(
                 snapshot_id=snapshot_id,
                 source_id=page["source_id"],
@@ -411,6 +439,7 @@ def extract_pending_pages(
         pages = pages[:limit]
 
     processed = 0
+    reused_cached = 0
     failed = 0
     started = time.perf_counter()
 
@@ -418,6 +447,36 @@ def extract_pending_pages(
         if verbose:
             print(f"[extract {idx}/{len(pages)}] raw_page_id={page['id']} {page['url']}", flush=True)
         try:
+            # Частичный пересчёт: если HTML-хеш не изменился с прошлого снимка — переиспользуем JSON без LLM
+            page_hash = page.get("content_hash")
+            cached = (
+                repo.get_cached_extracted_page(
+                    source_id=page["source_id"],
+                    content_hash=page_hash,
+                    parser_version=parser_version,
+                    llm_model=model,
+                )
+                if page_hash
+                else None
+            )
+            if cached is not None:
+                repo.upsert_extracted_page(
+                    raw_page_id=page["id"],
+                    source_id=page["source_id"],
+                    snapshot_id=snapshot_id,
+                    items=cached["items"],
+                    page_conditions=cached.get("page_conditions") or {},
+                    page_currency=cached.get("page_currency", "RUB"),
+                    parser_version=cached.get("parser_version", parser_version),
+                    schema_version=cached.get("schema_version", EXTRACTION_SCHEMA_VERSION),
+                    llm_model=cached.get("llm_model", model),
+                    content_hash=page_hash,
+                )
+                processed += 1
+                reused_cached += 1
+                repo.conn.commit()
+                continue
+
             extracted = extract_from_html(
                 page["selected_html"],
                 source_file=f"raw_page_{page['id']}.html",
@@ -436,7 +495,7 @@ def extract_pending_pages(
                 parser_version=extracted.get("parser_version", parser_version),
                 schema_version=extracted.get("extraction_schema_version", EXTRACTION_SCHEMA_VERSION),
                 llm_model=extracted.get("llm_model", model),
-                content_hash=extracted.get("content_hash") or page.get("content_hash"),
+                content_hash=page.get("content_hash") or extracted.get("content_hash"),
             )
             processed += 1
         except (ContextLimitError, URLError) as exc:
@@ -448,7 +507,7 @@ def extract_pending_pages(
                 error_message=str(exc),
             )
             failed += 1
-        except (OSError, ValueError, KeyError) as exc:
+        except (OSError, ValueError, TypeError, KeyError) as exc:
             repo.insert_scrape_error(
                 snapshot_id=snapshot_id,
                 source_id=page["source_id"],
@@ -466,6 +525,7 @@ def extract_pending_pages(
         "snapshot_id": snapshot_id,
         "pending": len(pages),
         "processed": processed,
+        "reused_cached": reused_cached,
         "failed": failed,
         "elapsed_sec": round(time.perf_counter() - started, 3),
     }
@@ -513,7 +573,7 @@ def normalize_snapshot_offers(
             }
             try:
                 normalized = normalize_extracted_payload(payload, rules=rules)
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 repo.insert_scrape_error(
                     snapshot_id=snapshot_id,
                     source_id=ep["source_id"],
@@ -525,6 +585,9 @@ def normalize_snapshot_offers(
                 continue
 
             for offer in normalized:
+                sec = offer.get("security_flags") or {}
+                if sec.get("injection_suspect") or sec.get("price_grounded") is False:
+                    continue
                 op_code = offer.get("operation_code")
                 batch_offers.append(
                     {
@@ -572,8 +635,12 @@ def build_snapshot_analytics(
         "rule_version": rule_version,
         "stats_exact_by_operation": repo.stats_exact_by_operation(snapshot_id, rule_version),
         "stats_from_by_operation": repo.stats_from_by_operation(snapshot_id, rule_version),
+        "stats_by_company_median": repo.stats_by_company_median(snapshot_id, rule_version),
         "stats_raw_vs_cleaned": repo.stats_raw_vs_cleaned(snapshot_id, rule_version),
         "price_type_breakdown": repo.price_type_breakdown(snapshot_id, rule_version),
+        "price_type_breakdown_target_ops": repo.price_type_breakdown_target_ops(
+            snapshot_id, rule_version
+        ),
         "conditions_completeness": repo.conditions_completeness(snapshot_id, rule_version),
         "error_summary": repo.get_error_summary(snapshot_id),
         "unavailable_pages": repo.get_unavailable_pages(snapshot_id),

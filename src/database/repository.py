@@ -258,6 +258,24 @@ class DatabaseRepository:
         row = self._query_one("count_extracted_pages", {"snapshot_id": snapshot_id})
         return int(row["total"]) if row else 0
 
+    def get_cached_extracted_page(
+        self,
+        *,
+        source_id: int,
+        content_hash: str,
+        parser_version: str = "1.0",
+        llm_model: str | None = None,
+    ) -> Row | None:
+        return self._query_one(
+            "get_cached_extracted_page",
+            {
+                "source_id": source_id,
+                "content_hash": content_hash,
+                "parser_version": parser_version,
+                "llm_model": llm_model,
+            },
+        )
+
     # --- offers ---
 
     def insert_offers_batch(self, offers: Iterable[Mapping[str, Any]]) -> int:
@@ -377,6 +395,20 @@ class DatabaseRepository:
     def price_type_breakdown(self, snapshot_id: int, rule_version: str = "v1") -> list[Row]:
         return self._query_all(
             "price_type_breakdown",
+            {"snapshot_id": snapshot_id, "rule_version": rule_version},
+        )
+
+    def price_type_breakdown_target_ops(
+        self, snapshot_id: int, rule_version: str = "v1"
+    ) -> list[Row]:
+        return self._query_all(
+            "price_type_breakdown_target_ops",
+            {"snapshot_id": snapshot_id, "rule_version": rule_version},
+        )
+
+    def stats_by_company_median(self, snapshot_id: int, rule_version: str = "v1") -> list[Row]:
+        return self._query_all(
+            "stats_by_company_median",
             {"snapshot_id": snapshot_id, "rule_version": rule_version},
         )
 

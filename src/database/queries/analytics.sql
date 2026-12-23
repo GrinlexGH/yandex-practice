@@ -136,7 +136,11 @@ WITH old_snap AS (
         o.price_type,
         o.price_min,
         o.price_max,
-        o.conditions
+        o.conditions,
+        row_number() OVER (
+            PARTITION BY o.source_id, o.operation_id, o.raw_operation, o.unit, o.work_scope
+            ORDER BY o.price_min NULLS LAST, o.price_max NULLS LAST, o.price_type, o.id
+        ) AS dup_rn
     FROM offers o
     WHERE o.snapshot_id = %(old_snapshot_id)s
       AND o.rule_version = %(rule_version)s
@@ -151,7 +155,11 @@ new_snap AS (
         o.price_type,
         o.price_min,
         o.price_max,
-        o.conditions
+        o.conditions,
+        row_number() OVER (
+            PARTITION BY o.source_id, o.operation_id, o.raw_operation, o.unit, o.work_scope
+            ORDER BY o.price_min NULLS LAST, o.price_max NULLS LAST, o.price_type, o.id
+        ) AS dup_rn
     FROM offers o
     WHERE o.snapshot_id = %(new_snapshot_id)s
       AND o.rule_version = %(rule_version)s
@@ -185,6 +193,7 @@ FULL OUTER JOIN new_snap
    AND old_snap.raw_operation = new_snap.raw_operation
    AND old_snap.unit = new_snap.unit
    AND old_snap.work_scope = new_snap.work_scope
+   AND old_snap.dup_rn = new_snap.dup_rn
 JOIN sources s ON s.id = COALESCE(new_snap.source_id, old_snap.source_id)
 LEFT JOIN operations op ON op.id = COALESCE(new_snap.operation_id, old_snap.operation_id)
 WHERE old_snap.source_id IS NULL
@@ -194,3 +203,59 @@ WHERE old_snap.source_id IS NULL
    OR old_snap.price_max  IS DISTINCT FROM new_snap.price_max
    OR old_snap.conditions IS DISTINCT FROM new_snap.conditions
 ORDER BY change_type, s.city, op.code, s.company_name;
+
+-- name: stats_by_company_median
+-- Медианы на уровне независимых компаний (1 компания = 1 голос, без перекоса крупных сайтов)
+WITH per_company AS (
+    SELECT
+        s.city,
+        op.code AS operation_code,
+        op.name AS operation_name,
+        o.price_type,
+        COALESCE(s.company_group, s.company_name) AS company_key,
+        percentile_cont(0.50) WITHIN GROUP (ORDER BY o.price_min) AS company_median
+    FROM offers o
+    JOIN sources s ON s.id = o.source_id
+    JOIN operations op ON op.id = o.operation_id
+    WHERE o.snapshot_id = %(snapshot_id)s
+      AND o.rule_version = %(rule_version)s
+      AND o.price_type IN ('exact', 'from')
+      AND o.price_min IS NOT NULL
+    GROUP BY s.city, op.code, op.name, o.price_type, COALESCE(s.company_group, s.company_name)
+)
+SELECT
+    city,
+    operation_code,
+    operation_name,
+    price_type,
+    count(*) AS independent_companies,
+    min(company_median) AS price_min,
+    percentile_cont(0.25) WITHIN GROUP (ORDER BY company_median) AS p25,
+    percentile_cont(0.50) WITHIN GROUP (ORDER BY company_median) AS median,
+    percentile_cont(0.75) WITHIN GROUP (ORDER BY company_median) AS p75,
+    max(company_median) AS price_max
+FROM per_company
+GROUP BY city, operation_code, operation_name, price_type
+ORDER BY city, operation_code, price_type;
+
+-- name: price_type_breakdown_target_ops
+-- Распределение типов цен строго по 5 целевым операциям (явный знаменатель Части 1)
+WITH base AS (
+    SELECT price_type
+    FROM offers
+    WHERE snapshot_id = %(snapshot_id)s
+      AND rule_version = %(rule_version)s
+      AND operation_id IS NOT NULL
+),
+tot AS (
+    SELECT count(*) AS denominator FROM base
+)
+SELECT
+    b.price_type,
+    count(*) AS numerator,
+    t.denominator,
+    round(100.0 * count(*) / NULLIF(t.denominator, 0), 2) AS share_pct
+FROM base b
+CROSS JOIN tot t
+GROUP BY b.price_type, t.denominator
+ORDER BY numerator DESC;
