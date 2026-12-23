@@ -13,14 +13,14 @@
 from __future__ import annotations
 
 import csv
-from decimal import Decimal
 import hashlib
 import json
 import os
-from pathlib import Path
 import tempfile
 import time
 import tracemalloc
+from decimal import Decimal
+from pathlib import Path
 from typing import Any
 from urllib.error import URLError
 from urllib.parse import urlparse
@@ -35,9 +35,14 @@ from parser.extractor import (
     compute_content_hash,
     extract_from_html,
 )
-from parser.normalizer import DEFAULT_RULES_PATH, load_rules, normalize_extracted_payload
+from parser.normalizer import (
+    DEFAULT_RULES_PATH,
+    load_rules,
+    normalize_extracted_payload,
+)
 from parser.schemas import EXTRACTION_SCHEMA_VERSION, PARSER_VERSION
-from sites_searcher.tavily_search_table import SearchError, search as tavily_search
+from sites_searcher.tavily_search_table import SearchError
+from sites_searcher.tavily_search_table import search as tavily_search
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -55,7 +60,7 @@ def _json_default(obj: Any) -> Any:
 
 def _company_name_from_url(url: str) -> str:
     host = (urlparse(url).hostname or url).lower()
-    return host[4:] if host.startswith("www.") else host
+    return host.removeprefix("www.")
 
 
 def import_sources_from_tavily(
@@ -75,7 +80,7 @@ def import_sources_from_tavily(
         raise RuntimeError("Не задан TAVILY_API_KEY (в окружении или через аргумент api_key).")
 
     try:
-        rows = tavily_search(query, pages, key, keep_undated)
+        outcome = tavily_search(query, key, pages=pages, keep_undated=keep_undated)
     except SearchError as exc:
         repo.insert_scrape_error(
             url=f"tavily://search?q={query}",
@@ -84,12 +89,13 @@ def import_sources_from_tavily(
         )
         raise
 
+    rows = outcome.rows
     saved = 0
     for row in rows:
-        url = (row.get("URL") or "").strip()
+        url = (row.url or "").strip()
         if not url:
             continue
-        title = (row.get("Название сайта") or "").strip() or _company_name_from_url(url)
+        title = (row.title or "").strip() or _company_name_from_url(url)
         repo.upsert_source(
             company_name=title,
             city=city,
@@ -242,10 +248,16 @@ def _select_html_with_selector9(
     num_ctx: int = 4096,
     threshold: float = 0.5,
 ) -> tuple[str, dict[str, Any]]:
-    """Запускает selector9 на строке HTML и возвращает (selected_html, selector_meta)."""
+    """Запускает selector_9_1 на строке HTML и возвращает (selected_html, selector_meta)."""
+    import sys
     from collections import Counter
+
     from lxml import html as lxml_html
-    from selector import selector9 as s9
+
+    selector_dir = str(Path(__file__).resolve().parent.parent / "selector")
+    if selector_dir not in sys.path:
+        sys.path.insert(0, selector_dir)
+    from selector import selector_9_1 as s9
 
     active_model = model or s9.MODEL
     source_hash = hashlib.sha256(raw_html.encode("utf-8")).hexdigest()
@@ -448,7 +460,7 @@ def extract_pending_pages(
                 error_message=str(exc),
             )
             failed += 1
-        except (OSError, ValueError, KeyError) as exc:
+        except (OSError, ValueError, TypeError, KeyError) as exc:
             repo.insert_scrape_error(
                 snapshot_id=snapshot_id,
                 source_id=page["source_id"],
@@ -513,7 +525,7 @@ def normalize_snapshot_offers(
             }
             try:
                 normalized = normalize_extracted_payload(payload, rules=rules)
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 repo.insert_scrape_error(
                     snapshot_id=snapshot_id,
                     source_id=ep["source_id"],
