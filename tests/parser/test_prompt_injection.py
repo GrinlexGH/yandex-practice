@@ -127,6 +127,24 @@ class TestPromptInjectionDefense(unittest.TestCase):
         self.assertFalse(offers[2]["is_comparable"])
         self.assertEqual(offers[2]["incomparable_reason"], "ungrounded_or_injection_suspect")
 
+    def test_compressor_strips_struck_del_prices_and_keeps_price_nav_dropdown(self) -> None:
+        html = (
+            "<html><body>"
+            "<nav class='main-menu'><a href='/about'>О компании</a></nav>"
+            "<nav class='dropdown-list-2 pr w-dropdown-list'>"
+            "<div>Чистка ноутбука от пыли</div><div>от 1 200 ₽</div>"
+            "</nav>"
+            "<p>Установка Windows от <del>1490</del> <s>1990</s> 350 руб</p>"
+            "</body></html>"
+        )
+        res = compress_html(html)
+        self.assertNotIn("О компании", res.text)
+        self.assertIn("Чистка ноутбука от пыли", res.text)
+        self.assertIn("от 1 200 ₽", res.text)
+        self.assertNotIn("1490", res.text)
+        self.assertNotIn("1990", res.text)
+        self.assertIn("350 руб", res.text)
+
 
 if __name__ == "__main__":
     unittest.main()
