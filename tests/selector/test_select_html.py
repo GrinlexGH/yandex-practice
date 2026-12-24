@@ -2,20 +2,14 @@
 
 import io
 import json
-import sys
 import unittest
 from contextlib import redirect_stdout
-from pathlib import Path
 from unittest.mock import patch
 
 from lxml import html
 
-
-# Как и pipeline, добавляем каталог для локальных импортов selector.
-SELECTOR_DIR = Path(__file__).resolve().parents[2] / "src" / "selector"
-with patch.object(sys, "path", [str(SELECTOR_DIR), *sys.path]):
-    import selector_9_1 as selector
-    from prompts import INSTRUCTION
+from selector import selector_9_1 as selector
+from selector.prompts import INSTRUCTION
 
 
 def model_response(keep: bool) -> dict:
@@ -31,7 +25,7 @@ def model_response(keep: bool) -> dict:
 
 class TestSelectHtml(unittest.TestCase):
     def select(self, source: str, *responses: dict, **settings):
-        with patch("classification.ask", side_effect=responses) as ask:
+        with patch("selector.classification.ask", side_effect=responses) as ask:
             with redirect_stdout(io.StringIO()):
                 selected = selector.select_html(source, **settings)
         prompts = [call.args[0] for call in ask.call_args_list]
@@ -40,7 +34,7 @@ class TestSelectHtml(unittest.TestCase):
     def test_sends_system_instruction_separately_from_page_text(self):
         service = "Замена аккумулятора ноутбука"
         response = json.dumps(model_response(keep=True))
-        with patch("ollama_client.urlopen", return_value=io.StringIO(response)) as urlopen:
+        with patch("selector.ollama_client.urlopen", return_value=io.StringIO(response)) as urlopen:
             with redirect_stdout(io.StringIO()):
                 selector.select_html(f"<p>{service}</p>")
 

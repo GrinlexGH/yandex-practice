@@ -2,12 +2,12 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 
-from html_cleanup import JSON_TYPES
-from html_rows import content_attributes, normalize, quote
-from protection import MAX_GROUP_CHARS, has_price, protection_reason
+from .html_cleanup import JSON_TYPES
+from .html_rows import content_attributes, normalize, quote
+from .protection import MAX_GROUP_CHARS, has_price, protection_reason
 
-PRICE_HEADING = re.compile(r"\b(?:цен[аы]|стоимость|тариф\w*|прайс)\b", re.I)
-NUMERIC_PRICE = re.compile(r"^(?:(?:от|до)\s+)?\d[\d\s.,–—-]*(?:\s*(?:₽|руб\.?|р\.))?$", re.I)
+PRICE_HEADING = re.compile(r"\b(?:цен[аы]|стоимость|тариф\w*|прайс)\b", re.IGNORECASE)
+NUMERIC_PRICE = re.compile(r"^(?:(?:от|до)\s+)?\d[\d\s.,–—-]*(?:\s*(?:₽|руб\.?|р\.))?$", re.IGNORECASE)
 HEADINGS = {f"h{i}" for i in range(1, 7)}
 INLINE = {"span", "b", "strong", "em", "i", "u", "small", "sup", "sub", "s", "strike", "mark", "abbr", "font", "a", "img", "br", "wbr", "label", "time", "code", "ins", "del", "cite", "q", "dfn"}
 TEXT_BLOCKS = {"div", "p", "li", "tr", "td", "th", "section", "article", "br", "dt", "dd"} | HEADINGS

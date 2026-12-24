@@ -3,7 +3,7 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
-from html_rows import PRICE_PROPERTIES
+from .html_rows import PRICE_PROPERTIES
 
 MAX_GROUP_CHARS = 1800
 SERVICE_TITLE_PROTECTION = 'распознанное название услуги'
@@ -14,10 +14,10 @@ PRICE_PROTECTIONS = {
     "атрибут цены",
 }
 
-MONEY = re.compile(r"\d[\d\s.,–—-]*\s*(?:₽|руб(?:\.|л\w*)?(?!\w)|р\.(?!\w))|₽\s*\d", re.I)
-FREE = re.compile(r"\bбесплат\w*\b|\bв\s+подарок\b", re.I)
-DISCOUNT = re.compile(r"\b(?:скидк\w*|акци\w*)\b.{0,80}\d+\s*%|\d+\s*%.{0,80}\bскидк\w*\b", re.I)
-PAYMENT = re.compile(r"\b(?:оплачива\w*|доплат\w*|предоплат\w*)\b|\b(?:входит|включен[аоы]?|включён[аоы]?)\s+в\s+(?:цену|стоимость)\b|\bбез\s+стоимости\b|\bне\s+включа\w*\s+(?:стоимость|цену)\b", re.I)
+MONEY = re.compile(r"\d[\d\s.,–—-]*\s*(?:₽|руб(?:\.|л\w*)?(?!\w)|р\.(?!\w))|₽\s*\d", re.IGNORECASE)
+FREE = re.compile(r"\bбесплат\w*\b|\bв\s+подарок\b", re.IGNORECASE)
+DISCOUNT = re.compile(r"\b(?:скидк\w*|акци\w*)\b.{0,80}\d+\s*%|\d+\s*%.{0,80}\bскидк\w*\b", re.IGNORECASE)
+PAYMENT = re.compile(r"\b(?:оплачива\w*|доплат\w*|предоплат\w*)\b|\b(?:входит|включен[аоы]?|включён[аоы]?)\s+в\s+(?:цену|стоимость)\b|\bбез\s+стоимости\b|\bне\s+включа\w*\s+(?:стоимость|цену)\b", re.IGNORECASE)
 
 
 def has_price(text):
@@ -28,7 +28,7 @@ def has_price(text):
 def service_title_patterns():
     operations = json.loads(RULES_PATH.read_text(encoding='utf-8'))['operations']
     return tuple(
-        re.compile(f"{re.escape(operation['name'])}|{operation['service_title_pattern']}", re.I)
+        re.compile(f"{re.escape(operation['name'])}|{operation['service_title_pattern']}", re.IGNORECASE)
         for operation in operations.values()
     )
 

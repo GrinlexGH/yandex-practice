@@ -2,7 +2,7 @@ import json
 import math
 from urllib.request import Request, urlopen
 
-from prompts import INSTRUCTION
+from .prompts import INSTRUCTION
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
 CONTEXT_SIZE = 4096

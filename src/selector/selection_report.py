@@ -1,7 +1,7 @@
 import json
 import math
 
-from protection import SERVICE_TITLE_PROTECTION
+from .protection import SERVICE_TITLE_PROTECTION
 
 
 def save_report(path, report):

@@ -2,8 +2,8 @@ import re
 
 from lxml import html
 
-from html_cleanup import drop_with_tail
-from html_rows import content_attributes, normalize
+from .html_cleanup import drop_with_tail
+from .html_rows import content_attributes, normalize
 
 STRUCTURAL_TAGS = {"html", "head", "body", "td", "th", "br", "hr", "base", "tr", "table", "thead", "tbody", "tfoot"}
 
@@ -65,7 +65,7 @@ def ensure_utf8_charset(document):
     for node in document.xpath('//meta'):
         if ('charset' in node.attrib
                 or (node.get('http-equiv', '').strip().lower() == 'content-type'
-                    and re.search(r'\bcharset\s*=', node.get('content', ''), re.I))):
+                    and re.search(r'\bcharset\s*=', node.get('content', ''), re.IGNORECASE))):
             drop_with_tail(node)
     head = document.find('head')
     if head is None:
