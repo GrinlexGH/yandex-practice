@@ -39,28 +39,48 @@ from parser.normalizer import (
 from parser.schemas import PARSER_VERSION
 
 
+def _value_at_rank(sorted_items: list[tuple[float, int]], rank: int) -> float:
+    acc = 0
+    for val, cnt in sorted_items:
+        acc += cnt
+        if acc > rank:
+            return val
+    return sorted_items[-1][0]
+
+
 def _weighted_quantile(freq: Counter[float], q: float) -> float | None:
-    """Точный квантиль (0..1) по частотному словарю (линейная интерполяция)."""
+    """Точный квантиль (0..1) по частотному словарю без разворачивания в полный массив."""
     total = sum(freq.values())
     if total == 0:
         return None
-    sorted_values: list[float] = []
-    for val in sorted(freq):
-        sorted_values.extend([val] * freq[val])
-    pos = (len(sorted_values) - 1) * q
+    sorted_items = sorted(freq.items())
+    pos = (total - 1) * q
     low_idx = int(pos)
-    high_idx = min(low_idx + 1, len(sorted_values) - 1)
+    high_idx = min(low_idx + 1, total - 1)
     frac = pos - low_idx
-    return round(sorted_values[low_idx] + (sorted_values[high_idx] - sorted_values[low_idx]) * frac, 2)
+    low_val = _value_at_rank(sorted_items, low_idx)
+    high_val = low_val if high_idx == low_idx else _value_at_rank(sorted_items, high_idx)
+    return round(low_val + (high_val - low_val) * frac, 2)
 
 
-def _group_key(offer: dict[str, Any]) -> tuple[str, str, str, str]:
+def is_offer_allowed_for_stats(offer: dict[str, Any]) -> bool:
+    """Единое правило допуска строк к статистике (отсекает инъекции и ungrounded)."""
+    sec = offer.get("security_flags") or {}
+    return not (sec.get("injection_suspect") or sec.get("price_grounded") is False)
+
+
+def _group_key(offer: dict[str, Any]) -> tuple[str, str, str, str, str]:
     meta = offer.get("source_meta") or {}
     city = str(meta.get("city") or "unknown")
     operation = str(offer.get("operation_code") or "unmapped")
     unit = str(offer.get("unit") or "unknown")
+    work_scope = str(offer.get("work_scope") or "unknown")
     price_type = str(offer.get("price_type") or "unknown")
-    return (city, operation, unit, price_type)
+    return (city, operation, unit, work_scope, price_type)
+
+
+def offer_group_label(offer: dict[str, Any]) -> str:
+    return "|".join(_group_key(offer))
 
 
 def _company_key(offer: dict[str, Any]) -> str:
@@ -76,10 +96,12 @@ def _company_key(offer: dict[str, Any]) -> str:
 
 def compute_group_stats(offers: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Считает число независимых исполнителей, медиану и p25–p75 по группам."""
-    group_freqs: dict[tuple[str, str, str, str], Counter[float]] = defaultdict(Counter)
-    group_companies: dict[tuple[str, str, str, str], set[str]] = defaultdict(set)
+    group_freqs: dict[tuple[str, str, str, str, str], Counter[float]] = defaultdict(Counter)
+    group_companies: dict[tuple[str, str, str, str, str], set[str]] = defaultdict(set)
 
     for offer in offers:
+        if not is_offer_allowed_for_stats(offer):
+            continue
         price = offer.get("price_min")
         if price is None:
             continue
@@ -94,7 +116,8 @@ def compute_group_stats(offers: list[dict[str, Any]]) -> dict[str, dict[str, Any
             "city": key[0],
             "operation_code": key[1],
             "unit": key[2],
-            "price_type": key[3],
+            "work_scope": key[3],
+            "price_type": key[4],
             "n_offers": sum(freq.values()),
             "n_companies": len(group_companies[key]),
             "p25": _weighted_quantile(freq, 0.25),
@@ -208,22 +231,24 @@ def run_batch_normalize(
     total_offers = 0
     comparable_offers = 0
     # Точное объединение частот по группам (работает одинаково и порциями, и целиком)
-    merged_freqs: dict[tuple[str, str, str, str], Counter[float]] = defaultdict(Counter)
-    merged_companies: dict[tuple[str, str, str, str], set[str]] = defaultdict(set)
+    merged_freqs: dict[tuple[str, str, str, str, str], Counter[float]] = defaultdict(Counter)
+    merged_companies: dict[tuple[str, str, str, str, str], set[str]] = defaultdict(set)
     # Наивные медианы по порциям — чтобы продемонстрировать расхождение со строгой медианой
-    chunk_medians: dict[tuple[str, str, str, str], list[float]] = defaultdict(list)
+    chunk_medians: dict[tuple[str, str, str, str, str], list[float]] = defaultdict(list)
 
     effective_chunk = chunk_size if chunk_size and chunk_size > 0 else max(len(json_files), 1)
 
     with output_jsonl.open("w", encoding="utf-8") as out:
         for start_idx in range(0, len(json_files), effective_chunk):
             batch_files = json_files[start_idx : start_idx + effective_chunk]
-            chunk_freqs: dict[tuple[str, str, str, str], Counter[float]] = defaultdict(Counter)
+            chunk_freqs: dict[tuple[str, str, str, str, str], Counter[float]] = defaultdict(Counter)
 
             for json_path in batch_files:
                 raw_data = json.loads(json_path.read_text(encoding="utf-8"))
                 offers = normalize_extracted_payload(raw_data, rules=rules)
                 for offer in offers:
+                    if not is_offer_allowed_for_stats(offer):
+                        continue
                     out.write(json.dumps(offer, ensure_ascii=False) + "\n")
                     total_offers += 1
                     if offer["is_comparable"]:
@@ -257,7 +282,8 @@ def run_batch_normalize(
             "city": key[0],
             "operation_code": key[1],
             "unit": key[2],
-            "price_type": key[3],
+            "work_scope": key[3],
+            "price_type": key[4],
             "n_offers": sum(freq.values()),
             "n_companies": len(merged_companies[key]),
             "p25": _weighted_quantile(freq, 0.25),
