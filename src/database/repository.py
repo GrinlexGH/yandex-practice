@@ -124,10 +124,12 @@ class DatabaseRepository:
     def get_sources_by_city(self, city: str) -> list[Row]:
         return self._query_all("get_sources_by_city", {"city": city})
 
-    def get_sources_pending_fetch(self, snapshot_id: int, city: str | None = None) -> list[Row]:
+    def get_sources_pending_fetch(
+        self, snapshot_id: int, city: str | None = None, limit: int | None = None
+    ) -> list[Row]:
         return self._query_all(
             "get_sources_pending_fetch",
-            {"snapshot_id": snapshot_id, "city": city},
+            {"snapshot_id": snapshot_id, "city": city, "limit": limit},
         )
 
     def get_operations_map(self) -> dict[str, int]:
@@ -183,10 +185,12 @@ class DatabaseRepository:
             },
         )
 
-    def get_pages_pending_select(self, snapshot_id: int, selector_version: str = "v9") -> list[Row]:
+    def get_pages_pending_select(
+        self, snapshot_id: int, selector_version: str = "v9", limit: int | None = None
+    ) -> list[Row]:
         return self._query_all(
             "get_pages_pending_select",
-            {"snapshot_id": snapshot_id, "selector_version": selector_version},
+            {"snapshot_id": snapshot_id, "selector_version": selector_version, "limit": limit},
         )
 
     def get_pages_pending_extract(
@@ -194,6 +198,7 @@ class DatabaseRepository:
         snapshot_id: int,
         parser_version: str = "1.0",
         llm_model: str | None = None,
+        limit: int | None = None,
     ) -> list[Row]:
         return self._query_all(
             "get_pages_pending_extract",
@@ -201,6 +206,7 @@ class DatabaseRepository:
                 "snapshot_id": snapshot_id,
                 "parser_version": parser_version,
                 "llm_model": llm_model,
+                "limit": limit,
             },
         )
 
@@ -330,6 +336,15 @@ class DatabaseRepository:
                 "source_ids": source_ids,
             },
         )
+
+    def get_normalized_extracted_page_ids(
+        self, snapshot_id: int, rule_version: str
+    ) -> set[int]:
+        rows = self._query_all(
+            "get_normalized_extracted_page_ids",
+            {"snapshot_id": snapshot_id, "rule_version": rule_version},
+        )
+        return {int(row["extracted_page_id"]) for row in rows}
 
     def export_offers(self, snapshot_id: int, rule_version: str = "v1") -> list[Row]:
         return self._query_all(

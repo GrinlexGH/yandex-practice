@@ -1,5 +1,5 @@
 -- name: stats_exact_by_operation
--- Точные сопоставимые цены: число независимых компаний, p25, медиана, p75 (Часть 1 и Часть 2 кейса)
+-- Точные сопоставимые цены сайтов компаний: число независимых компаний, p25, медиана, p75
 SELECT
     s.city,
     op.code AS operation_code,
@@ -18,13 +18,14 @@ JOIN sources s ON s.id = o.source_id
 JOIN operations op ON op.id = o.operation_id
 WHERE o.snapshot_id = %(snapshot_id)s
   AND o.rule_version = %(rule_version)s
+  AND s.source_kind = 'company_site'
   AND o.price_type = 'exact'
   AND o.price_min IS NOT NULL
 GROUP BY s.city, op.code, op.name, o.unit, o.work_scope
 ORDER BY s.city, op.code, o.unit, o.work_scope;
 
 -- name: stats_from_by_operation
--- Нижние границы цен «от» считаются отдельно от точных (Часть 1 кейса)
+-- Нижние границы цен «от» сайтов компаний считаются отдельно от точных
 SELECT
     s.city,
     op.code AS operation_code,
@@ -43,28 +44,51 @@ JOIN sources s ON s.id = o.source_id
 JOIN operations op ON op.id = o.operation_id
 WHERE o.snapshot_id = %(snapshot_id)s
   AND o.rule_version = %(rule_version)s
+  AND s.source_kind = 'company_site'
   AND o.price_type = 'from'
   AND o.price_min IS NOT NULL
 GROUP BY s.city, op.code, op.name, o.unit, o.work_scope
 ORDER BY s.city, op.code, o.unit, o.work_scope;
 
 -- name: stats_raw_vs_cleaned
+-- Все числовые цены (включая from/range/каталоги и неразмеченные) против очищенных exact сайтов компаний
 SELECT
     s.city,
-    op.code AS operation_code,
+    COALESCE(op.code, 'unmapped') AS operation_code,
     count(*) FILTER (WHERE o.price_min IS NOT NULL) AS raw_numeric_count,
     percentile_cont(0.50) WITHIN GROUP (ORDER BY o.price_min)
         FILTER (WHERE o.price_min IS NOT NULL) AS raw_median,
-    count(*) FILTER (WHERE o.price_type = 'exact' AND o.price_min IS NOT NULL) AS exact_count,
+    count(*) FILTER (
+        WHERE s.source_kind = 'company_site'
+          AND o.price_type = 'exact'
+          AND o.price_min IS NOT NULL
+    ) AS exact_count,
     percentile_cont(0.50) WITHIN GROUP (ORDER BY o.price_min)
-        FILTER (WHERE o.price_type = 'exact' AND o.price_min IS NOT NULL) AS exact_median
+        FILTER (
+            WHERE s.source_kind = 'company_site'
+              AND o.price_type = 'exact'
+              AND o.price_min IS NOT NULL
+        ) AS exact_median,
+    count(*) FILTER (
+        WHERE s.source_kind = 'company_site'
+          AND o.price_type = 'exact'
+          AND o.work_scope IN ('work_only', 'with_parts')
+          AND o.price_min IS NOT NULL
+    ) AS comparable_exact_count,
+    percentile_cont(0.50) WITHIN GROUP (ORDER BY o.price_min)
+        FILTER (
+            WHERE s.source_kind = 'company_site'
+              AND o.price_type = 'exact'
+              AND o.work_scope IN ('work_only', 'with_parts')
+              AND o.price_min IS NOT NULL
+        ) AS comparable_exact_median
 FROM offers o
 JOIN sources s ON s.id = o.source_id
-JOIN operations op ON op.id = o.operation_id
+LEFT JOIN operations op ON op.id = o.operation_id
 WHERE o.snapshot_id = %(snapshot_id)s
   AND o.rule_version = %(rule_version)s
-GROUP BY s.city, op.code
-ORDER BY s.city, op.code;
+GROUP BY s.city, COALESCE(op.code, 'unmapped')
+ORDER BY s.city, operation_code;
 
 -- name: price_type_breakdown
 WITH base AS (
@@ -167,6 +191,7 @@ new_snap AS (
 SELECT
     CASE
         WHEN old_snap.source_id IS NULL THEN 'new'
+        WHEN new_snap.source_id IS NULL AND (rp_new.id IS NULL OR rp_new.is_available = false) THEN 'unavailable'
         WHEN new_snap.source_id IS NULL THEN 'removed'
         WHEN old_snap.price_type IS DISTINCT FROM new_snap.price_type
           OR old_snap.price_min  IS DISTINCT FROM new_snap.price_min
@@ -194,6 +219,9 @@ FULL OUTER JOIN new_snap
    AND old_snap.unit = new_snap.unit
    AND old_snap.work_scope = new_snap.work_scope
    AND old_snap.dup_rn = new_snap.dup_rn
+LEFT JOIN raw_pages rp_new
+    ON rp_new.snapshot_id = %(new_snapshot_id)s
+   AND rp_new.source_id = old_snap.source_id
 JOIN sources s ON s.id = COALESCE(new_snap.source_id, old_snap.source_id)
 LEFT JOIN operations op ON op.id = COALESCE(new_snap.operation_id, old_snap.operation_id)
 WHERE old_snap.source_id IS NULL
@@ -205,12 +233,14 @@ WHERE old_snap.source_id IS NULL
 ORDER BY change_type, s.city, op.code, s.company_name;
 
 -- name: stats_by_company_median
--- Медианы на уровне независимых компаний (1 компания = 1 голос, без перекоса крупных сайтов)
+-- Медианы на уровне независимых компаний (1 компания = 1 голос) с разделением по unit и work_scope
 WITH per_company AS (
     SELECT
         s.city,
         op.code AS operation_code,
         op.name AS operation_name,
+        o.unit,
+        o.work_scope,
         o.price_type,
         COALESCE(s.company_group, s.company_name) AS company_key,
         percentile_cont(0.50) WITHIN GROUP (ORDER BY o.price_min) AS company_median
@@ -219,14 +249,24 @@ WITH per_company AS (
     JOIN operations op ON op.id = o.operation_id
     WHERE o.snapshot_id = %(snapshot_id)s
       AND o.rule_version = %(rule_version)s
+      AND s.source_kind = 'company_site'
       AND o.price_type IN ('exact', 'from')
       AND o.price_min IS NOT NULL
-    GROUP BY s.city, op.code, op.name, o.price_type, COALESCE(s.company_group, s.company_name)
+    GROUP BY
+        s.city,
+        op.code,
+        op.name,
+        o.unit,
+        o.work_scope,
+        o.price_type,
+        COALESCE(s.company_group, s.company_name)
 )
 SELECT
     city,
     operation_code,
     operation_name,
+    unit,
+    work_scope,
     price_type,
     count(*) AS independent_companies,
     min(company_median) AS price_min,
@@ -235,8 +275,8 @@ SELECT
     percentile_cont(0.75) WITHIN GROUP (ORDER BY company_median) AS p75,
     max(company_median) AS price_max
 FROM per_company
-GROUP BY city, operation_code, operation_name, price_type
-ORDER BY city, operation_code, price_type;
+GROUP BY city, operation_code, operation_name, unit, work_scope, price_type
+ORDER BY city, operation_code, unit, work_scope, price_type;
 
 -- name: price_type_breakdown_target_ops
 -- Распределение типов цен строго по 5 целевым операциям (явный знаменатель Части 1)

@@ -48,7 +48,8 @@ WHERE rp.snapshot_id = %(snapshot_id)s
       rp.selected_html IS NULL
       OR rp.selector_version IS DISTINCT FROM %(selector_version)s
   )
-ORDER BY rp.id;
+ORDER BY rp.id
+LIMIT %(limit)s;
 
 -- name: get_pages_pending_extract
 SELECT rp.id, rp.snapshot_id, rp.source_id, rp.url, rp.content_hash, rp.selected_html
@@ -61,7 +62,8 @@ WHERE rp.snapshot_id = %(snapshot_id)s
   AND rp.is_available = true
   AND rp.selected_html IS NOT NULL
   AND ep.id IS NULL
-ORDER BY rp.id;
+ORDER BY rp.id
+LIMIT %(limit)s;
 
 -- name: get_unavailable_pages
 SELECT rp.id, rp.snapshot_id, rp.source_id, s.company_name, s.city, rp.url, rp.http_status, rp.fetched_at
