@@ -327,6 +327,66 @@ class TestNormalizer(unittest.TestCase):
         self.assertEqual(clean_conds["surcharges"], "unknown")
         self.assertNotEqual(clean_conds["zero_condition"], "unknown")
 
+    def test_pr3_review_bounds_conditional_zero_and_tariff_dedup(self) -> None:
+        payload = {
+            "llm_model": "qwen3.5:4b-q4_K_M",
+            "page_currency": "RUB",
+            "page_conditions": {
+                "pricing_note": "unknown",
+                "parts_note": "unknown",
+                "callout_note": "unknown",
+                "diagnostics_note": "unknown",
+                "disassembly_note": "unknown",
+                "min_order_note": "unknown",
+                "surcharges_note": "unknown",
+            },
+            "items": [
+                # Верхняя граница цены "до 1500 ₽" не должна становиться exact
+                {
+                    "service_raw": "Замена термопасты ноутбука",
+                    "price_raw": "до 1 500 ₽",
+                    "unit_raw": "за услугу",
+                    "condition_raw": "unknown",
+                },
+                # Условный ноль прямо внутри price_raw
+                {
+                    "service_raw": "Диагностика ноутбука",
+                    "price_raw": "0 ₽ при ремонте",
+                    "unit_raw": "за услугу",
+                    "condition_raw": "unknown",
+                },
+                # Два тарифа с одной суммой, но разным составом — не должны схлопываться в один
+                {
+                    "service_raw": "Замена ОЗУ ноутбука",
+                    "price_raw": "1 000 ₽",
+                    "unit_raw": "за услугу",
+                    "condition_raw": "без стоимости детали",
+                },
+                {
+                    "service_raw": "Замена ОЗУ ноутбука",
+                    "price_raw": "1 000 ₽",
+                    "unit_raw": "за штуку",
+                    "condition_raw": "с деталью",
+                },
+            ],
+        }
+        offers = normalize_extracted_payload(payload)
+        self.assertEqual(len(offers), 4)
+
+        by_service = [o for o in offers if o["raw_operation"] == "Замена термопасты ноутбука"]
+        self.assertEqual(by_service[0]["price_type"], "range")
+        self.assertEqual(by_service[0]["price_min"], 0.0)
+        self.assertEqual(by_service[0]["price_max"], 1500.0)
+
+        diag = next(o for o in offers if o["raw_operation"] == "Диагностика ноутбука")
+        self.assertEqual(diag["price_type"], "zero_conditional")
+        self.assertEqual(diag["price_min"], 0.0)
+        self.assertIn("при ремонте", diag["conditions"]["zero_condition"].lower())
+
+        ram_offers = [o for o in offers if o["raw_operation"] == "Замена ОЗУ ноутбука"]
+        self.assertEqual(len(ram_offers), 2)
+        self.assertEqual({o["work_scope"] for o in ram_offers}, {"work_only", "with_parts"})
+
 
 if __name__ == "__main__":
     unittest.main()
