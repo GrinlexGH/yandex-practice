@@ -1,5 +1,8 @@
-from dataclasses import dataclass, fields
+from __future__ import annotations
 
+from dataclasses import dataclass, fields
+from datetime import datetime
+from decimal import Decimal
 from typing import Any, Literal, get_args
 
 PriceType = Literal["exact", "from", "range", "zero_conditional", "negotiable", "missing"]
