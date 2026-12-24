@@ -7,14 +7,15 @@ from typing import Any
 EXTRACTION_SCHEMA_VERSION = "1.0"
 PARSER_VERSION = "1.0"
 
-# Операции из migrations/20261207101919_seed_operations.sql
-OPERATION_CODES = (
-    "battery_replacement",
-    "thermal_paste_replacement",
-    "windows_installation",
-    "dust_cleaning",
-    "ram_replacement",
-)
+# Единый справочник целевых операций (соответствует migrations/20261207101919_seed_operations.sql)
+OPERATION_NAMES: dict[str, str] = {
+    "battery_replacement": "Замена аккумулятора",
+    "thermal_paste_replacement": "Замена термопасты",
+    "windows_installation": "Установка Windows",
+    "dust_cleaning": "Чистка от пыли",
+    "ram_replacement": "Замена ОЗУ",
+}
+OPERATION_CODES = tuple(OPERATION_NAMES)
 
 # CHECK-ограничения из migrations/20261207101850_init_schema.sql
 PRICE_TYPES = (

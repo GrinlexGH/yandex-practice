@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from decimal import Decimal
 import json
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,13 @@ def _resolve_snapshot_id(repo: DatabaseRepository, name_or_id: str) -> int:
     return int(snap["id"])
 
 
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("Значение должно быть положительным целым числом (>= 1).")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Оркестратор пайплайна прайсов (PostgreSQL)")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -66,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     # discover-csv
     p_dc = sub.add_parser("discover-csv", help="Импорт сайтов из CSV → sources")
     p_dc.add_argument("csv_path", type=Path, help="Путь к CSV-файлу")
-    p_dc.add_argument("--city", required=True, help="Город по умолчанию")
+    p_dc.add_argument("--city", required=True, help="Санкт-Петербург")
     p_dc.add_argument("--discovery-type", choices=["catalog", "search", "direct"], default="search")
     p_dc.add_argument("--platform", default="csv_import")
     p_dc.add_argument("--query", default=None)
@@ -101,8 +108,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_n = sub.add_parser("normalize", help="Нормализация из extracted_pages → offers (без LLM)")
     p_n.add_argument("--snapshot", required=True, help="Имя или ID снимка")
     p_n.add_argument("--rules", type=Path, default=DEFAULT_RULES_PATH)
-    p_n.add_argument("--chunk-size", type=int, default=50)
-    p_n.add_argument("--no-replace", action="store_true", help="Не удалять старые offers этого снимка/правил")
+    p_n.add_argument("--chunk-size", type=_positive_int, default=50)
+    p_n.add_argument("--no-replace", action="store_true", help="Не удалять старые offers этого снимка/правил (дописывать только отсутствующие страницы)")
 
     # analyze
     p_a = sub.add_parser("analyze", help="Расчёт статистик по БД и экспорт")
@@ -146,7 +153,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL)
     p_all.add_argument("--extract-pause", type=float, default=0.0)
     p_all.add_argument("--rules", type=Path, default=DEFAULT_RULES_PATH)
-    p_all.add_argument("--chunk-size", type=int, default=50)
+    p_all.add_argument("--chunk-size", type=_positive_int, default=50)
     p_all.add_argument("--no-replace", action="store_true")
     p_all.add_argument("--limit", type=int, default=None, help="Лимит сайтов для пробного прогона")
     p_all.add_argument("--out", type=Path, default=Path("data/exports"), help="Папка для аналитики и CSV offers")

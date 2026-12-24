@@ -4,9 +4,8 @@ from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING
 
-from price_arbiter import Offer.py
+from price_arbiter.Offer import Offer
 
 TARGET_COMPANIES = 10
 

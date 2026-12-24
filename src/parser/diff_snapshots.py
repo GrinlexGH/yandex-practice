@@ -13,7 +13,11 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from parser.batch import compute_group_stats
+from parser.batch import (
+    compute_group_stats,
+    is_offer_allowed_for_stats,
+    offer_group_label,
+)
 
 COMPARED_FIELDS = (
     "operation_code",
@@ -44,12 +48,7 @@ def _index_offers(offers: list[dict[str, Any]]) -> dict[tuple[str, str, int], di
 
 
 def _offer_group_label(offer: dict[str, Any]) -> str:
-    meta = offer.get("source_meta") or {}
-    city = str(meta.get("city") or "unknown")
-    operation = str(offer.get("operation_code") or "unmapped")
-    unit = str(offer.get("unit") or "unknown")
-    price_type = str(offer.get("price_type") or "unknown")
-    return f"{city}|{operation}|{unit}|{price_type}"
+    return offer_group_label(offer)
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -106,6 +105,7 @@ def diff_snapshots(
         if key not in curr_map:
             if key[0] in unavailable:
                 unavailable_items.append(prev)
+                affected_groups.add(_offer_group_label(prev))
             else:
                 removed_items.append(prev)
                 affected_groups.add(_offer_group_label(prev))
@@ -130,11 +130,17 @@ def incremental_recalculate(
     prev_stats: dict[str, dict[str, Any]],
     curr_offers: list[dict[str, Any]],
     affected_groups: set[str],
-) -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
-    """Пересчитывает статистики только для затронутых групп и сравнивает стоимость с полным пересчётом."""
+    *,
+    benchmark_full: bool = False,
+) -> tuple[dict[str, dict[str, Any]], dict[str, float | int | None]]:
+    """Пересчитывает статистики только для затронутых групп (полный прогон — только при benchmark_full=True)."""
     t_partial_start = time.perf_counter()
     updated_stats = dict(prev_stats)
-    filtered_offers = [o for o in curr_offers if _offer_group_label(o) in affected_groups]
+    filtered_offers = [
+        o
+        for o in curr_offers
+        if is_offer_allowed_for_stats(o) and _offer_group_label(o) in affected_groups
+    ]
     recomputed = compute_group_stats(filtered_offers)
     for group in affected_groups:
         if group in recomputed:
@@ -143,9 +149,11 @@ def incremental_recalculate(
             updated_stats.pop(group, None)
     partial_sec = round(time.perf_counter() - t_partial_start, 6)
 
-    t_full_start = time.perf_counter()
-    _ = compute_group_stats(curr_offers)
-    full_sec = round(time.perf_counter() - t_full_start, 6)
+    full_sec: float | None = None
+    if benchmark_full:
+        t_full_start = time.perf_counter()
+        _ = compute_group_stats(curr_offers)
+        full_sec = round(time.perf_counter() - t_full_start, 6)
 
     return updated_stats, {
         "partial_recalc_sec": partial_sec,
@@ -165,6 +173,11 @@ def main() -> None:
         default=[],
         help="Список недоступных источников (URL или имён файлов)",
     )
+    cli.add_argument(
+        "--benchmark-full",
+        action="store_true",
+        help="Дополнительно замерить полный пересчёт для сравнения с частичным",
+    )
     cli.add_argument("-o", "--output", type=Path, default=None, help="Файл для отчёта JSON")
     args = cli.parse_args()
 
@@ -178,7 +191,10 @@ def main() -> None:
     )
     prev_stats = compute_group_stats(prev_offers)
     updated_stats, cost = incremental_recalculate(
-        prev_stats, curr_offers, set(diff["affected_groups"])
+        prev_stats,
+        curr_offers,
+        set(diff["affected_groups"]),
+        benchmark_full=args.benchmark_full,
     )
 
     report = {

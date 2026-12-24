@@ -100,6 +100,8 @@ uv run python -m parser.diff_snapshots data/normalized/snap_1.jsonl data/normali
 
 ```bash
 uv run python -m unittest discover -s tests/parser -v
+uv run python -m unittest discover -s tests/analytics -v
+uv run python -m unittest discover -s tests/selector -v
 uv run python -m unittest discover -s tests/database -v
 
 # Живая проверка устойчивости Qwen на тестовой странице с 5 видами инъекций:

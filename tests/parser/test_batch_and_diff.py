@@ -58,7 +58,7 @@ class TestBatchAndDiff(unittest.TestCase):
             full_report = run_batch_normalize(ext_dir, tmp_path / "full.jsonl", chunk_size=None)
             chunk_report = run_batch_normalize(ext_dir, tmp_path / "chunk.jsonl", chunk_size=2)
 
-            key = "СПб|thermal_paste_replacement|per_service|exact"
+            key = "СПб|thermal_paste_replacement|per_service|with_parts|exact"
             self.assertEqual(full_report["group_stats"][key]["median"], 100.0)
             self.assertEqual(chunk_report["group_stats"][key]["median"], 100.0)
             self.assertEqual(full_report["group_stats"][key]["p25"], chunk_report["group_stats"][key]["p25"])
@@ -131,10 +131,13 @@ class TestBatchAndDiff(unittest.TestCase):
         prev_stats = compute_group_stats(prev)
         updated, cost = incremental_recalculate(prev_stats, curr, set(diff["affected_groups"]))
         self.assertEqual(
-            updated["СПб|thermal_paste_replacement|per_service|exact"]["median"],
+            updated["СПб|thermal_paste_replacement|per_service|with_parts|exact"]["median"],
             1200.0,
         )
-        self.assertEqual(cost["recomputed_groups"], 2)
+        # Группа единственной недоступной страницы помечена на пересчёт и очищена
+        self.assertNotIn("СПб|ram_replacement|per_service|work_only|exact", updated)
+        self.assertEqual(cost["recomputed_groups"], 3)
+        self.assertIsNone(cost["full_recalc_sec"])
 
 
 if __name__ == "__main__":

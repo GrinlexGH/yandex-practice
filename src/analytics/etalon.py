@@ -9,41 +9,25 @@ import hashlib
 import json
 import math
 import random
+import re
 import statistics
 import sys
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-try:
-    from parser.schemas import (
-        CONDITION_KEYS,
-        OPERATION_CODES,
-        PRICE_TYPES,
-        UNITS,
-        WORK_SCOPES,
-    )
-except ImportError:
-    CONDITION_KEYS = (
-        "parts",
-        "callout",
-        "diagnostics",
-        "disassembly",
-        "min_order",
-        "surcharges",
-        "zero_condition",
-    )
-    OPERATION_CODES = (
-        "battery_replacement",
-        "thermal_paste_replacement",
-        "windows_installation",
-        "dust_cleaning",
-        "ram_replacement",
-    )
-    PRICE_TYPES = ("exact", "from", "range", "zero_conditional", "negotiable", "missing")
-    UNITS = ("unknown", "per_service", "per_item", "per_hour")
-    WORK_SCOPES = ("unknown", "work_only", "with_parts", "diagnostics_only", "callout_only")
+_SRC_DIR = str(Path(__file__).resolve().parent.parent)
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from parser.schemas import (
+    CONDITION_KEYS,
+    OPERATION_CODES,
+    PRICE_TYPES,
+    UNITS,
+    WORK_SCOPES,
+)
 
 SOURCE_FIELDNAMES = [
     "company_group", "company_name", "url", "source_platform",
@@ -453,7 +437,7 @@ def evaluate_etalon(filled_csv: Path, key_csv: Path, manifest_json: Path) -> dic
     return {
         "schema_version": "etalon_analytics_v1",
         "analytics_ready": True,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "manifest_summary": {
             "seed": manifest.get("seed"),
             "input_rows": manifest.get("input_rows"),
@@ -500,15 +484,64 @@ def evaluate_recall(recall_csv: Path, offers: list[dict[str, Any]]) -> dict[str,
     return {"recall": _ratio(len(manual) - len(missed), len(manual)), "missed": missed}
 
 
-def _find_separate_paid_diagnostics(company_offers: list[dict[str, Any]]) -> float | None:
-    if any(o["work_scope"] == "diagnostics_only" and o["price_type"] == "zero_conditional" for o in company_offers):
+_UNRELATED_DIAG_RE = re.compile(
+    r"залит|покупк|датчик|срочн|смартфон|айфон|iphone|планшет|ipad|телефон|моноблок"
+    r"|компонентн|пайк|материнск|видеокарт|сервер|телевизор|принтер",
+    re.IGNORECASE,
+)
+_FREE_ON_REPAIR_DIAG_RE = re.compile(
+    r"(бесплатн|0\s*(?:р|руб|₽)).*(ремонт|дальнейш|заказ|работ)"
+    r"|диагностика\s*[—:-]?\s*(?:бесплатн|0\b)",
+    re.IGNORECASE,
+)
+
+
+def _find_separate_paid_diagnostics(
+    company_offers: list[dict[str, Any]],
+    *,
+    target_offer: dict[str, Any] | None = None,
+) -> float | None:
+    """Находит применимую к выбранному ремонту отдельную плату за диагностику.
+
+    Правила:
+    - Если в условиях выбранной услуги указана бесплатная диагностика при ремонте -> 0.0.
+    - Иначе ищем общую диагностику ноутбука на той же странице (target_offer['url']).
+    - Исключаем специализированные диагностики (после залития, перед покупкой, пайка/материнская плата, смартфоны и т.п.).
+    - Если на странице несколько разных платных тарифов диагностики и неясно, какой относится к ремонту -> None (unknown).
+    """
+    if target_offer is not None:
+        diag_cond = str((target_offer.get("conditions") or {}).get("diagnostics") or "")
+        if diag_cond and diag_cond != "unknown" and _FREE_ON_REPAIR_DIAG_RE.search(diag_cond):
+            return 0.0
+
+    target_url = url_key(target_offer["url"]) if target_offer and target_offer.get("url") else None
+    diag_offers = [
+        o
+        for o in company_offers
+        if o["work_scope"] == "diagnostics_only"
+        and (target_url is None or url_key(o.get("url", "")) == target_url)
+        and not _UNRELATED_DIAG_RE.search(
+            f"{o.get('raw_operation', '')} {o.get('condition_text', '')}"
+        )
+    ]
+    if not diag_offers:
+        return None
+    if any(
+        o["price_type"] == "zero_conditional"
+        or (o["price_type"] == "exact" and o["price_min"] == 0.0)
+        for o in diag_offers
+    ):
         return 0.0
-    for o in company_offers:
-        if o["work_scope"] == "diagnostics_only":
-            if o["price_type"] in ("exact", "from") and o["price_min"] is not None and o["price_min"] > 0:
-                return o["price_min"]
-            if o["price_type"] in ("exact", "zero_conditional") and o["price_min"] == 0.0:
-                return 0.0
+
+    paid_fees = {
+        float(o["price_min"])
+        for o in diag_offers
+        if o["price_type"] in ("exact", "from")
+        and o["price_min"] is not None
+        and o["price_min"] > 0
+    }
+    if len(paid_fees) == 1:
+        return next(iter(paid_fees))
     return None
 
 
@@ -535,7 +568,7 @@ def build_scenario_table(offers: list[dict[str, Any]], *, operation_code: str, l
                 o["price_min"] if o["price_min"] is not None else 1e9,
             ),
         )
-        sep_diag = _find_separate_paid_diagnostics(comp_offers)
+        sep_diag = _find_separate_paid_diagnostics(comp_offers, target_offer=best)
         known_scope = best["work_scope"] in ("work_only", "with_parts")
         has_numeric_base = best["price_type"] in ("exact", "from", "range") and best["price_min"] is not None
         if known_scope and has_numeric_base:

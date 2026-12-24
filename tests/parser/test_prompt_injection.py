@@ -145,6 +145,36 @@ class TestPromptInjectionDefense(unittest.TestCase):
         self.assertNotIn("1990", res.text)
         self.assertIn("350 руб", res.text)
 
+    def test_grounding_rejects_number_borrowed_from_another_row(self) -> None:
+        page_text = (
+            "| Замена батареи ноутбука | 2 500 руб. |\n"
+            "| Раздел: ремонт смартфонов |\n"
+            "| Замена стекла iPhone | 1 200 руб. |\n"
+            "| Прошивка BIOS | 3 000 руб. |\n"
+            "| Чистка ноутбука от пыли | 1 800 руб. |\n"
+            "| Установка Windows | 990 руб. |"
+        )
+        llm_items = [
+            {
+                "service_raw": "Замена батареи ноутбука",
+                "price_raw": "990 руб.",  # число взято с чужой строки внизу страницы
+                "unit_raw": "за услугу",
+                "condition_raw": "unknown",
+                "evidence_quote": "Замена батареи ноутбука",
+            },
+            {
+                "service_raw": "Чистка ноутбука от пыли",
+                "price_raw": "1 800 руб.",  # число из той же строки
+                "unit_raw": "за услугу",
+                "condition_raw": "unknown",
+                "evidence_quote": "Чистка ноутбука от пыли | 1 800 руб.",
+            },
+        ]
+        verified, summary = verify_items_grounding(llm_items, page_text)
+        self.assertFalse(verified[0]["security_flags"]["price_grounded"])
+        self.assertTrue(verified[1]["security_flags"]["price_grounded"])
+        self.assertEqual(summary["ungrounded_price_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

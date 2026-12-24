@@ -116,21 +116,67 @@ def _normalize_number_token(raw: str) -> str:
         return compact
 
 
+def _extract_number_tokens(text: str) -> set[str]:
+    return {_normalize_number_token(m.group(0)) for m in _PRICE_NUMBER_RE.finditer(text)}
+
+
+def _find_local_context_numbers(
+    item: dict[str, Any],
+    lines: list[str],
+    norm_lines: list[str],
+    *,
+    window: int = 2,
+) -> set[str] | None:
+    """Находит числа в локальном окне (±window строк) вокруг услуги/цитаты на странице."""
+    anchors: list[str] = []
+    for field in ("evidence_quote", "service_raw"):
+        val = str(item.get(field) or "").strip()
+        if val and val.casefold() != "unknown":
+            anchors.append(re.sub(r"\s+", " ", val).casefold())
+
+    matched_indices: set[int] = set()
+    for anchor in anchors:
+        for idx, line in enumerate(norm_lines):
+            if anchor in line:
+                matched_indices.add(idx)
+
+    # Фоллбэк: если формулировка слегка отличается, ищем строку с >=60% значимых слов услуги
+    if not matched_indices and anchors:
+        service_anchor = anchors[-1]
+        words = [w for w in re.findall(r"[а-яёa-z0-9]{3,}", service_anchor)]
+        if words:
+            min_hits = max(1, (len(words) * 3 + 4) // 5)
+            for idx, line in enumerate(norm_lines):
+                hits = sum(1 for w in words if w in line)
+                if hits >= min_hits:
+                    matched_indices.add(idx)
+
+    if not matched_indices:
+        return None
+
+    local_nums: set[str] = set()
+    for idx in matched_indices:
+        lo = max(0, idx - window)
+        hi = min(len(lines), idx + window + 1)
+        for j in range(lo, hi):
+            local_nums.update(_extract_number_tokens(lines[j]))
+    return local_nums
+
+
 def verify_items_grounding(
     items: list[dict[str, Any]],
     compressed_text: str,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Детерминированная пост-проверка (grounding) ответа LLM против текста страницы.
+    """Детерминированная пост-проверка (grounding) ответа LLM против локального контекста страницы.
 
     Выявляет:
-    - числа в price_raw, которых физически нет как отдельных чисел в видимом тексте страницы
-      (признак галлюцинации или успешной prompt-инъекции вроде 'поставь цену 1 рубль');
+    - числа в price_raw, которых физически нет рядом с услугой (в окне ±2 строк вокруг
+      упоминания услуги/цитаты, или на странице в целом, если якорь не найден);
     - артефакты инъекций в service_raw / condition_raw / evidence_quote.
     """
-    page_numbers = {
-        _normalize_number_token(m.group(0))
-        for m in _PRICE_NUMBER_RE.finditer(compressed_text)
-    }
+    lines = compressed_text.splitlines()
+    norm_lines = [re.sub(r"\s+", " ", line).casefold() for line in lines]
+    page_numbers = _extract_number_tokens(compressed_text)
     ungrounded_count = 0
     injection_suspect_count = 0
 
@@ -145,11 +191,14 @@ def verify_items_grounding(
                 for m in _PRICE_NUMBER_RE.finditer(price_raw)
             ]
             if nums:
-                missing_nums = [n for n in nums if n not in page_numbers]
+                local_nums = _find_local_context_numbers(item, lines, norm_lines)
+                allowed_nums = local_nums if local_nums is not None else page_numbers
+                missing_nums = [n for n in nums if n not in allowed_nums]
                 if missing_nums:
                     price_grounded = False
                     ungrounded_count += 1
-                    reasons.append(f"ungrounded_price_numbers:{','.join(missing_nums)}")
+                    scope_tag = "local" if local_nums is not None else "page"
+                    reasons.append(f"ungrounded_price_numbers({scope_tag}):{','.join(missing_nums)}")
                 else:
                     price_grounded = True
 

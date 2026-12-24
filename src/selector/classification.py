@@ -1,8 +1,8 @@
 import time
 
-from ollama_client import CONTEXT_SIZE, ask, score
-from prompts import INSTRUCTION, build_prompt, local_id_map, single_prompt
-from selection_report import save_report
+from .ollama_client import CONTEXT_SIZE, ask, score
+from .prompts import INSTRUCTION, build_prompt, local_id_map, single_prompt
+from .selection_report import save_report
 
 THRESHOLD = 0.5
 
@@ -12,6 +12,9 @@ def model_decision(probability, threshold):
 
 
 def classify(rows, batches, model, report, path=None, *, threshold=THRESHOLD, context_size=CONTEXT_SIZE):
+    """Классифицирует группы батчами: общий префикс контекста пачки переиспользуется KV-кэшем Ollama,
+    при этом каждая целевая группа оценивается отдельным 1-токенным запросом logprobs (0/1).
+    Для сокращения числа вызовов защищённые группы отфильтровываются до формирования пачек."""
     report['system'] = INSTRUCTION
     probabilities = report['probabilities']
     for i, batch in enumerate(batches, 1):

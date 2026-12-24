@@ -6,22 +6,23 @@ import hashlib
 import json
 from collections import Counter
 from pathlib import Path
+
 from lxml import html
 from lxml.etree import LxmlError
 
-from classification import THRESHOLD, classify, model_decision
-from grouping import make_groups
-from html_cleanup import clean_technical
-from html_rows import prepare_rows
-from html_selection import apply_groups, ensure_utf8_charset
-from ollama_client import (
+from .classification import THRESHOLD, classify, model_decision
+from .grouping import make_groups
+from .html_cleanup import clean_technical
+from .html_rows import prepare_rows
+from .html_selection import apply_groups, ensure_utf8_charset
+from .ollama_client import (
     CONTEXT_SIZE,
     KEEP_ALIVE,
     RESPONSE_TOKENS,
     SAMPLING,
     TOP_LOGPROBS,
 )
-from prompts import (
+from .prompts import (
     BATCH_CHARS,
     INSTRUCTION,
     build_prompt,
@@ -31,8 +32,8 @@ from prompts import (
     render_tree,
     single_prompt,
 )
-from protection import disable_price_protection
-from selection_report import cache_stats, save_report, validate_replay
+from .protection import disable_price_protection
+from .selection_report import cache_stats, save_report, validate_replay
 
 MODEL = "qwen3.5:4b-q4_K_M"
 BATCH_IDS = 1
@@ -177,6 +178,67 @@ def _prepare_html(source_html, no_protection):
     return document, rows, groups, technical, disabled
 
 
+def select_html_with_meta(
+    source_html: str,
+    *,
+    model=MODEL,
+    batch_size=BATCH_IDS,
+    batch_chars=BATCH_CHARS,
+    num_ctx=CONTEXT_SIZE,
+    threshold=THRESHOLD,
+    no_protection=False,
+    skip_protected=True,
+) -> tuple[str, dict]:
+    """Отобрать группы из текста HTML и вернуть (selected_html, meta_stats)."""
+    if not 0 <= threshold <= 1:
+        raise ValueError('--threshold должен быть от 0 до 1')
+    _validate_run_settings(batch_size, batch_chars, num_ctx)
+
+    active_model = model or MODEL
+    document, rows, groups, technical, disabled = _prepare_html(source_html, no_protection)
+    protected = {g.id: g.protection for g in groups if g.protection}
+    target_groups = [g for g in groups if not g.protection] if skip_protected else groups
+    batches = list(make_batches(rows, target_groups, batch_size, batch_chars))
+
+    probabilities = {
+        gid: {
+            'logprob_0': None,
+            'logprob_1': None,
+            'p_keep': 1.0,
+            'score_status': 'protected',
+            'model_decision': True,
+            'final_decision': True,
+        }
+        for gid in (protected if skip_protected else ())
+    }
+    report = {'requests': [], 'probabilities': probabilities}
+    if batches:
+        classify(rows, batches, active_model, report, threshold=threshold, context_size=num_ctx)
+    selected_bytes, _, _, rejected = _select_document(document, rows, groups, report, threshold)
+    selected_str = selected_bytes.decode('utf-8')
+
+    meta = {
+        'version': '9.1',
+        'model': active_model,
+        'threshold': threshold,
+        'batch_size': batch_size,
+        'stats': {
+            'technical_removed': technical,
+            'groups': len(groups),
+            'protected': len(protected),
+            'to_model': len(target_groups),
+            'removed_groups': len(rejected),
+            'kept_groups': len(groups) - len(rejected),
+            'actual_requests': len(report['requests']),
+            'disabled_price_protection': len(disabled),
+            'original_bytes': len(source_html.encode('utf-8')),
+            'selected_bytes': len(selected_bytes),
+            **cache_stats(report['requests']),
+        },
+    }
+    return selected_str, meta
+
+
 def select_html(
     source_html: str,
     *,
@@ -188,16 +250,17 @@ def select_html(
     no_protection=False,
 ) -> str:
     """Отобрать группы из текста HTML и вернуть новую страницу в виде строки."""
-    if not 0 <= threshold <= 1:
-        raise ValueError('--threshold должен быть от 0 до 1')
-    _validate_run_settings(batch_size, batch_chars, num_ctx)
-
-    document, rows, groups, _, _ = _prepare_html(source_html, no_protection)
-    batches = list(make_batches(rows, groups, batch_size, batch_chars))
-    report = {'requests': [], 'probabilities': {}}
-    classify(rows, batches, model, report, threshold=threshold, context_size=num_ctx)
-    selected_html, *_ = _select_document(document, rows, groups, report, threshold)
-    return selected_html.decode('utf-8')
+    selected_str, _ = select_html_with_meta(
+        source_html,
+        model=model,
+        batch_size=batch_size,
+        batch_chars=batch_chars,
+        num_ctx=num_ctx,
+        threshold=threshold,
+        no_protection=no_protection,
+        skip_protected=False,
+    )
+    return selected_str
 
 
 def main():

@@ -182,8 +182,11 @@ def _classify_price(
         return "negotiable", None, None, "unknown"
 
     # Проверка бесплатных предложений и «нуля при условии»
-    if _matches_any(price_norm, price_patterns["free"]):
-        relevant_notes = [condition_norm]
+    is_free_price = _matches_any(price_norm, price_patterns["free"]) or bool(
+        re.search(r"(?:^|\s)0(?:[.,]0+)?\s*(?:руб\.?|р\.?|₽)(?=\s|$|[.,;)])", price_norm)
+    )
+    if is_free_price:
+        relevant_notes = [price_norm, condition_norm]
         if _matches_any(service_norm, rules["scope_patterns"]["diagnostics_only"]):
             relevant_notes.append(_norm_text(page_conditions.get("diagnostics_note")))
         if _matches_any(service_norm, rules["scope_patterns"]["callout_only"]):
@@ -193,18 +196,19 @@ def _classify_price(
         if combined_cond and _matches_any(
             combined_cond, price_patterns["zero_conditional_markers"]
         ):
-            # Сохраняем исходную формулировку условия
-            raw_zero_note = (
-                page_conditions.get("diagnostics_note")
-                if _matches_any(service_norm, rules["scope_patterns"]["diagnostics_only"])
-                and _is_known(page_conditions.get("diagnostics_note"))
-                else (
-                    page_conditions.get("callout_note")
-                    if _matches_any(service_norm, rules["scope_patterns"]["callout_only"])
-                    and _is_known(page_conditions.get("callout_note"))
-                    else condition_norm
-                )
-            )
+            # Сохраняем исходную формулировку условия (приоритет: текст самой цены -> заметка страницы -> condition_raw)
+            if _matches_any(price_norm, price_patterns["zero_conditional_markers"]):
+                raw_zero_note: Any = price_raw
+            elif _matches_any(
+                service_norm, rules["scope_patterns"]["diagnostics_only"]
+            ) and _is_known(page_conditions.get("diagnostics_note")):
+                raw_zero_note = page_conditions.get("diagnostics_note")
+            elif _matches_any(
+                service_norm, rules["scope_patterns"]["callout_only"]
+            ) and _is_known(page_conditions.get("callout_note")):
+                raw_zero_note = page_conditions.get("callout_note")
+            else:
+                raw_zero_note = condition_norm
             return "zero_conditional", 0.0, 0.0, str(raw_zero_note)
         return "exact", 0.0, 0.0, "unknown"
 
@@ -224,8 +228,25 @@ def _classify_price(
 
     first_num = nums[0]
 
-    # Явный маркер «от» в цене
-    if _matches_any(price_norm, price_patterns["from_markers"]):
+    # Верхняя граница без нижней («до 1500 ₽», «не более 1500», «<= 1500») не является точной ценой
+    upper_bound_markers = price_patterns.get(
+        "upper_bound_markers",
+        [
+            r"(?:^|\s)до\s+\d",
+            r"\bне\s+(?:более|выше)\s+\d",
+            r"(?:<=|≤)\s*\d",
+        ],
+    )
+    if _matches_any(price_norm, upper_bound_markers):
+        return "range", 0.0, first_num, "unknown"
+
+    # Явный маркер нижней границы («от», «>=», «не менее», «от N+») или ориентировочной оценки
+    lower_bound_markers = [
+        *price_patterns["from_markers"],
+        r"(?:>=|≥)\s*\d",
+        r"\bне\s+ниже\s+\d",
+    ]
+    if _matches_any(price_norm, lower_bound_markers):
         return "from", first_num, None, "unknown"
 
     # Скрытая цена «от» из условия записи или общей оговорки страницы («стартовые расценки»)
@@ -361,6 +382,107 @@ def _coerce_extracted_input(data: Any) -> dict[str, Any]:
     raise ValueError("Неподдерживаемый формат входного JSON для нормализатора.")
 
 
+def normalize_single_item(
+    item: dict[str, Any],
+    *,
+    doc: dict[str, Any],
+    page_conditions: dict[str, str],
+    page_currency: str,
+    active_rules: dict[str, Any],
+    is_excluded_url: bool,
+    laptop_ops_on_page: set[str],
+    parsed_at: str,
+) -> dict[str, Any] | None:
+    """Нормализует одну позицию услуги из extracted.json в запись формата offers."""
+    service_raw = (item.get("service_raw") or item.get("service") or "").strip()
+    if not service_raw:
+        return None
+
+    price_raw = item.get("price_raw")
+    unit_raw = item.get("unit_raw") or "unknown"
+    condition_raw = item.get("condition_raw") or "unknown"
+    evidence_quote = item.get("evidence_quote") or "unknown"
+
+    service_norm = _norm_text(service_raw)
+    condition_norm = _norm_text(condition_raw)
+    parts_note_norm = _norm_text(page_conditions.get("parts_note"))
+    pricing_note_norm = _norm_text(page_conditions.get("pricing_note"))
+
+    is_part = _is_pure_part(service_norm, active_rules)
+    is_non_laptop = _is_non_laptop_device(service_norm, active_rules)
+    operation_code = None if is_excluded_url else _match_operation(service_norm, active_rules)
+    if (
+        operation_code is not None
+        and operation_code in laptop_ops_on_page
+        and re.search(r"\b(?:компьютер\w*|пк)\b", service_norm)
+        and not re.search(
+            r"\b(?:ноутбук\w*|ультрабук\w*|нетбук\w*|macbook|макбук\w*)\b", service_norm
+        )
+    ):
+        operation_code = None
+        is_non_laptop = True
+
+    unit = _classify_unit(unit_raw, service_norm, price_raw, evidence_quote, active_rules)
+    work_scope, parts_cond = _classify_scope(
+        service_norm, condition_norm, parts_note_norm, pricing_note_norm, operation_code, active_rules
+    )
+    price_type, price_min, price_max, zero_cond = _classify_price(
+        price_raw, condition_norm, service_norm, page_conditions, active_rules
+    )
+    conditions = _build_conditions(
+        service_norm, condition_raw, parts_cond, zero_cond, page_conditions, active_rules
+    )
+    currency = _normalize_currency(price_raw, page_currency)
+
+    security_flags = item.get("security_flags")
+    is_comparable, incomparable_reason = _assess_comparability(
+        is_pure_part=is_part,
+        is_non_laptop=is_non_laptop,
+        operation_code=operation_code,
+        price_type=price_type,
+        work_scope=work_scope,
+        security_flags=security_flags,
+    )
+
+    condition_parts = [
+        txt
+        for txt in (
+            condition_raw if _is_known(condition_raw) else "",
+            page_conditions.get("pricing_note")
+            if price_type == "from" and _is_known(page_conditions.get("pricing_note"))
+            else "",
+        )
+        if txt
+    ]
+    condition_text = "; ".join(condition_parts) if condition_parts else None
+
+    offer: dict[str, Any] = {
+        "source_file": doc.get("source_file", ""),
+        "source_url": doc.get("source_url"),
+        "source_meta": doc.get("source_meta", {}),
+        "operation_code": operation_code,
+        "raw_operation": service_raw,
+        "raw_price": price_raw,
+        "price_type": price_type,
+        "price_min": price_min,
+        "price_max": price_max,
+        "currency": currency,
+        "unit": unit,
+        "work_scope": work_scope,
+        "conditions": conditions,
+        "condition_text": condition_text,
+        "evidence_quote": evidence_quote if _is_known(evidence_quote) else None,
+        "security_flags": security_flags,
+        "is_comparable": is_comparable,
+        "incomparable_reason": incomparable_reason,
+        "rule_version": active_rules["rule_version"],
+        "llm_model": doc.get("llm_model"),
+        "parsed_at": parsed_at,
+    }
+    validate_offer_record(offer)
+    return offer
+
+
 def normalize_extracted_payload(
     extracted_data: Any,
     *,
@@ -373,8 +495,6 @@ def normalize_extracted_payload(
 
     page_conditions = doc.get("page_conditions") or default_page_conditions()
     page_currency = doc.get("page_currency", "RUB")
-    rule_version = active_rules["rule_version"]
-    llm_model = doc.get("llm_model")
     parsed_at = datetime.now(UTC).isoformat()
 
     source_url = doc.get("source_url") or ""
@@ -395,106 +515,47 @@ def normalize_extracted_payload(
                     laptop_ops_on_page.add(op)
 
     offers: list[dict[str, Any]] = []
-    seen_page_items: dict[tuple[str, str | None], int] = {}
+    # Ключ дедупликации учитывает единицу, состав и условие, чтобы разные тарифы с одной суммой не склеивались
+    seen_page_items: dict[tuple[str, str | None, str, str, str], int] = {}
 
     for item in doc["items"]:
-        service_raw = (item.get("service_raw") or item.get("service") or "").strip()
-        if not service_raw:
+        offer = normalize_single_item(
+            item,
+            doc=doc,
+            page_conditions=page_conditions,
+            page_currency=page_currency,
+            active_rules=active_rules,
+            is_excluded_url=is_excluded_url,
+            laptop_ops_on_page=laptop_ops_on_page,
+            parsed_at=parsed_at,
+        )
+        if offer is None:
             continue
 
-        price_raw = item.get("price_raw")
-        unit_raw = item.get("unit_raw") or "unknown"
-        condition_raw = item.get("condition_raw") or "unknown"
-        evidence_quote = item.get("evidence_quote") or "unknown"
-
-        service_norm = _norm_text(service_raw)
-        condition_norm = _norm_text(condition_raw)
-        parts_note_norm = _norm_text(page_conditions.get("parts_note"))
-        pricing_note_norm = _norm_text(page_conditions.get("pricing_note"))
-
-        is_part = _is_pure_part(service_norm, active_rules)
-        is_non_laptop = _is_non_laptop_device(service_norm, active_rules)
-        operation_code = None if is_excluded_url else _match_operation(service_norm, active_rules)
-        if (
-            operation_code is not None
-            and operation_code in laptop_ops_on_page
-            and re.search(r"\b(?:компьютер\w*|пк)\b", service_norm)
-            and not re.search(r"\b(?:ноутбук\w*|ультрабук\w*|нетбук\w*|macbook|макбук\w*)\b", service_norm)
-        ):
-            operation_code = None
-            is_non_laptop = True
-
-        unit = _classify_unit(unit_raw, service_norm, price_raw, evidence_quote, active_rules)
-        work_scope, parts_cond = _classify_scope(
-            service_norm, condition_norm, parts_note_norm, pricing_note_norm, operation_code, active_rules
-        )
-        price_type, price_min, price_max, zero_cond = _classify_price(
-            price_raw, condition_norm, service_norm, page_conditions, active_rules
-        )
-        conditions = _build_conditions(
-            service_norm, condition_raw, parts_cond, zero_cond, page_conditions, active_rules
-        )
-        currency = _normalize_currency(price_raw, page_currency)
-
-        security_flags = item.get("security_flags")
-        is_comparable, incomparable_reason = _assess_comparability(
-            is_pure_part=is_part,
-            is_non_laptop=is_non_laptop,
-            operation_code=operation_code,
-            price_type=price_type,
-            work_scope=work_scope,
-            security_flags=security_flags,
-        )
-
-        # Дедупликация в пределах одной страницы (отдаём приоритет записи с ценой)
-        dedup_key = (service_norm, _norm_text(price_raw) or None)
+        service_norm = _norm_text(offer["raw_operation"])
+        price_key = _norm_text(offer["raw_price"]) or None
+        cond_key = _norm_text(item.get("condition_raw")) if _is_known(item.get("condition_raw")) else ""
+        dedup_key = (service_norm, price_key, offer["unit"], offer["work_scope"], cond_key)
         if dedup_key in seen_page_items:
             continue
-        missing_key = (service_norm, None)
-        if price_type != "missing" and missing_key in seen_page_items:
-            replace_idx = seen_page_items.pop(missing_key)
-            offers[replace_idx] = None  # type: ignore[assignment]
-        elif price_type == "missing" and any(
-            k[0] == service_norm and k[1] is not None for k in seen_page_items
+
+        # Если есть такая же строка без цены — отдаём приоритет строке с ценой
+        if offer["price_type"] != "missing":
+            for existing_key in [
+                k
+                for k in seen_page_items
+                if k[0] == service_norm
+                and k[1] is None
+                and k[4] in ("", cond_key)
+            ]:
+                replace_idx = seen_page_items.pop(existing_key)
+                offers[replace_idx] = None  # type: ignore[assignment]
+        elif any(
+            k[0] == service_norm and k[1] is not None and k[4] in ("", cond_key)
+            for k in seen_page_items
         ):
             continue
 
-        condition_parts = [
-            txt
-            for txt in (
-                condition_raw if _is_known(condition_raw) else "",
-                page_conditions.get("pricing_note")
-                if price_type == "from" and _is_known(page_conditions.get("pricing_note"))
-                else "",
-            )
-            if txt
-        ]
-        condition_text = "; ".join(condition_parts) if condition_parts else None
-
-        offer: dict[str, Any] = {
-            "source_file": doc.get("source_file", ""),
-            "source_url": doc.get("source_url"),
-            "source_meta": doc.get("source_meta", {}),
-            "operation_code": operation_code,
-            "raw_operation": service_raw,
-            "raw_price": price_raw,
-            "price_type": price_type,
-            "price_min": price_min,
-            "price_max": price_max,
-            "currency": currency,
-            "unit": unit,
-            "work_scope": work_scope,
-            "conditions": conditions,
-            "condition_text": condition_text,
-            "evidence_quote": evidence_quote if _is_known(evidence_quote) else None,
-            "security_flags": security_flags,
-            "is_comparable": is_comparable,
-            "incomparable_reason": incomparable_reason,
-            "rule_version": rule_version,
-            "llm_model": llm_model,
-            "parsed_at": parsed_at,
-        }
-        validate_offer_record(offer)
         seen_page_items[dedup_key] = len(offers)
         offers.append(offer)
 

@@ -13,10 +13,8 @@
 from __future__ import annotations
 
 import csv
-import hashlib
 import json
 import os
-import tempfile
 import time
 import tracemalloc
 from decimal import Decimal
@@ -161,9 +159,7 @@ def fetch_pending_raw_pages(
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Скачивает HTML для всех pending-источников снимка с паузами и логированием ошибок."""
-    sources = repo.get_sources_pending_fetch(snapshot_id, city=city)
-    if limit is not None:
-        sources = sources[:limit]
+    sources = repo.get_sources_pending_fetch(snapshot_id, city=city, limit=limit)
 
     fetched = 0
     unavailable = 0
@@ -254,107 +250,17 @@ def _select_html_with_selector9(
     threshold: float = 0.5,
 ) -> tuple[str, dict[str, Any]]:
     """Запускает selector_9_1 на строке HTML и возвращает (selected_html, selector_meta)."""
-    import sys
-    from collections import Counter
+    from selector.selector_9_1 import select_html_with_meta
 
-    from lxml import html as lxml_html
-
-    selector_dir = str(Path(__file__).resolve().parent.parent / "selector")
-    if selector_dir not in sys.path:
-        sys.path.insert(0, selector_dir)
-    from selector import selector_9_1 as s9
-
-    active_model = model or s9.MODEL
-    source_hash = hashlib.sha256(raw_html.encode("utf-8")).hexdigest()
-    document = lxml_html.document_fromstring(raw_html)
-    technical = s9.clean_technical(document)
-    rows = s9.prepare_rows(document)
-    groups = s9.make_groups(document, rows)
-    protected = {g.id: g.protection for g in groups if g.protection}
-    unprotected_groups = [g for g in groups if not g.protection]
-    batches = list(s9.make_batches(rows, unprotected_groups, batch_size, batch_chars))
-
-    stats = {
-        "technical_removed": technical,
-        "original_candidates": sum(r.removable for r in rows),
-        "groups": len(groups),
-        "protected": len(protected),
-        "to_model": len(unprotected_groups),
-        "planned_batches": len(batches),
-        "planned_requests": len(unprotected_groups),
-        "planned_batch_sizes": dict(sorted(Counter(map(len, batches)).items())),
-        "max_planned_prompt_chars": max((s9.max_prompt_chars(rows, b) for b in batches), default=0),
-        "group_kinds": dict(Counter(g.kind for g in groups)),
-        "protection_reasons": dict(Counter(protected.values())),
-        "disabled_price_protection": 0,
-        "disabled_protection_reasons": {},
-    }
-    report: dict[str, Any] = {
-        "version": "9.0",
-        "source": "<db:raw_pages>",
-        "source_sha256": source_hash,
-        "model": active_model,
-        "settings": {
-            **s9.SAMPLING,
-            "think": False,
-            "num_ctx": num_ctx,
-            "num_predict": s9.RESPONSE_TOKENS,
-            "batch_size": batch_size,
-            "batch_chars": batch_chars,
-            "no_protection": False,
-            "threshold": threshold,
-            "response_format": "logprobs",
-            "logprobs": True,
-            "top_logprobs": s9.TOP_LOGPROBS,
-            "keep_alive": s9.KEEP_ALIVE,
-        },
-        "inference_threshold": threshold,
-        "status": "running",
-        "stats": stats,
-        "groups": [vars(g) for g in groups],
-        "disabled_protection": {},
-        "requests": [],
-        "probabilities": {
-            gid: {
-                "logprob_0": None,
-                "logprob_1": None,
-                "p_keep": 1.0,
-                "score_status": "protected",
-                "model_decision": True,
-                "final_decision": True,
-            }
-            for gid in protected
-        },
-    }
-
-    with tempfile.TemporaryDirectory(prefix="selector9_") as tmp:
-        tmp_dir = Path(tmp)
-        source_path = tmp_dir / "source.html"
-        output_path = tmp_dir / "selected.html"
-        report_path = tmp_dir / "selection.json"
-        source_path.write_text(raw_html, encoding="utf-8")
-
-        s9.classify(
-            rows,
-            batches,
-            active_model,
-            report,
-            report_path,
-            threshold=threshold,
-            context_size=num_ctx,
-        )
-        s9.finish(document, rows, groups, report, source_path, output_path, report_path, threshold)
-        selected_html = output_path.read_text(encoding="utf-8")
-
-    meta = {
-        "version": report.get("version"),
-        "model": active_model,
-        "threshold": threshold,
-        "batch_size": batch_size,
-        "stats": report.get("stats", {}),
-        "result": report.get("result", {}),
-    }
-    return selected_html, meta
+    return select_html_with_meta(
+        raw_html,
+        model=model,
+        batch_size=batch_size,
+        batch_chars=batch_chars,
+        num_ctx=num_ctx,
+        threshold=threshold,
+        skip_protected=True,
+    )
 
 
 def select_pending_raw_pages(
@@ -370,9 +276,11 @@ def select_pending_raw_pages(
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Прогоняет selector9 для всех pending-страниц снимка и сохраняет selected_html в raw_pages."""
-    pages = repo.get_pages_pending_select(snapshot_id, selector_version=selector_version)
-    if limit is not None:
-        pages = pages[:limit]
+    pages = repo.get_pages_pending_select(
+        snapshot_id,
+        selector_version=selector_version,
+        limit=limit,
+    )
 
     processed = 0
     failed = 0
@@ -434,9 +342,8 @@ def extract_pending_pages(
         snapshot_id,
         parser_version=parser_version,
         llm_model=model,
+        limit=limit,
     )
-    if limit is not None:
-        pages = pages[:limit]
 
     processed = 0
     reused_cached = 0
@@ -539,7 +446,10 @@ def normalize_snapshot_offers(
     chunk_size: int = 50,
     replace_existing: bool = True,
 ) -> dict[str, Any]:
-    """Пересчитывает offers из extracted_pages порциями с замером времени и пиковой памяти."""
+    """Пересчитывает offers из extracted_pages порциями в одной транзакции."""
+    if chunk_size < 1:
+        raise ValueError("chunk_size должен быть >= 1")
+
     rules = load_rules(rules_path)
     rule_version = rules["rule_version"]
     ops_map = repo.get_operations_map()
@@ -548,66 +458,80 @@ def normalize_snapshot_offers(
     started = time.perf_counter()
 
     deleted = 0
-    if replace_existing:
-        deleted = repo.delete_offers_by_snapshot_and_rule(snapshot_id, rule_version)
-
     pages_processed = 0
+    pages_skipped = 0
     offers_inserted = 0
     failed = 0
 
-    for batch in repo.iter_extracted_pages(snapshot_id, chunk_size=chunk_size):
-        batch_offers: list[dict[str, Any]] = []
-        for ep in batch:
-            payload = {
-                "source_file": f"raw_page_{ep['raw_page_id']}.html",
-                "source_url": ep["url"],
-                "source_meta": {
-                    "company_name": ep["company_name"],
-                    "company_group": ep["company_group"],
-                    "city": ep["city"],
-                },
-                "llm_model": ep["llm_model"],
-                "page_currency": ep["page_currency"],
-                "page_conditions": ep["page_conditions"],
-                "items": ep["items"],
-            }
-            try:
-                normalized = normalize_extracted_payload(payload, rules=rules)
-            except (ValueError, TypeError) as exc:
-                repo.insert_scrape_error(
-                    snapshot_id=snapshot_id,
-                    source_id=ep["source_id"],
-                    url=ep["url"],
-                    stage="normalize",
-                    error_message=str(exc),
-                )
-                failed += 1
-                continue
+    try:
+        if replace_existing:
+            deleted = repo.delete_offers_by_snapshot_and_rule(snapshot_id, rule_version)
+            existing_ep_ids: set[int] = set()
+        else:
+            existing_ep_ids = repo.get_normalized_extracted_page_ids(snapshot_id, rule_version)
 
-            for offer in normalized:
-                sec = offer.get("security_flags") or {}
-                if sec.get("injection_suspect") or sec.get("price_grounded") is False:
+        for batch in repo.iter_extracted_pages(snapshot_id, chunk_size=chunk_size):
+            batch_offers: list[dict[str, Any]] = []
+            for ep in batch:
+                if ep["id"] in existing_ep_ids:
+                    pages_skipped += 1
                     continue
-                op_code = offer.get("operation_code")
-                batch_offers.append(
-                    {
-                        **offer,
-                        "snapshot_id": snapshot_id,
-                        "source_id": ep["source_id"],
-                        "raw_page_id": ep["raw_page_id"],
-                        "extracted_page_id": ep["id"],
-                        "operation_id": ops_map.get(op_code) if op_code else None,
-                    }
-                )
-            pages_processed += 1
+                payload = {
+                    "source_file": f"raw_page_{ep['raw_page_id']}.html",
+                    "source_url": ep["url"],
+                    "source_meta": {
+                        "company_name": ep["company_name"],
+                        "company_group": ep["company_group"],
+                        "city": ep["city"],
+                    },
+                    "llm_model": ep["llm_model"],
+                    "page_currency": ep["page_currency"],
+                    "page_conditions": ep["page_conditions"],
+                    "items": ep["items"],
+                }
+                try:
+                    normalized = normalize_extracted_payload(payload, rules=rules)
+                except (ValueError, TypeError) as exc:
+                    repo.insert_scrape_error(
+                        snapshot_id=snapshot_id,
+                        source_id=ep["source_id"],
+                        url=ep["url"],
+                        stage="normalize",
+                        error_message=str(exc),
+                    )
+                    failed += 1
+                    continue
 
-        if batch_offers:
-            offers_inserted += repo.insert_offers_batch(batch_offers)
+                for offer in normalized:
+                    sec = offer.get("security_flags") or {}
+                    if sec.get("injection_suspect") or sec.get("price_grounded") is False:
+                        continue
+                    op_code = offer.get("operation_code")
+                    batch_offers.append(
+                        {
+                            **offer,
+                            "snapshot_id": snapshot_id,
+                            "source_id": ep["source_id"],
+                            "raw_page_id": ep["raw_page_id"],
+                            "extracted_page_id": ep["id"],
+                            "operation_id": ops_map.get(op_code) if op_code else None,
+                        }
+                    )
+                pages_processed += 1
+
+            if batch_offers:
+                offers_inserted += repo.insert_offers_batch(batch_offers)
+
+        # Один атомарный commit: при сбое между порциями снимок откатывается целиком.
         repo.conn.commit()
+    except Exception:
+        repo.conn.rollback()
+        raise
+    finally:
+        _, peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
 
     elapsed_sec = round(time.perf_counter() - started, 4)
-    _, peak_bytes = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
 
     return {
         "snapshot_id": snapshot_id,
@@ -615,6 +539,7 @@ def normalize_snapshot_offers(
         "chunk_size": chunk_size,
         "deleted_previous": deleted,
         "pages_processed": pages_processed,
+        "pages_skipped": pages_skipped,
         "offers_inserted": offers_inserted,
         "failed": failed,
         "elapsed_sec": elapsed_sec,
@@ -693,6 +618,7 @@ def compare_snapshots(
         "new": sum(1 for c in changes if c["change_type"] == "new"),
         "changed": sum(1 for c in changes if c["change_type"] == "changed"),
         "removed": sum(1 for c in changes if c["change_type"] == "removed"),
+        "unavailable": sum(1 for c in changes if c["change_type"] == "unavailable"),
         "unavailable_pages": len(unavailable),
     }
     result = {

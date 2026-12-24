@@ -51,6 +51,13 @@ WHERE snapshot_id = %(snapshot_id)s
   AND rule_version = %(rule_version)s
   AND source_id = ANY(%(source_ids)s);
 
+-- name: get_normalized_extracted_page_ids
+SELECT DISTINCT extracted_page_id
+FROM offers
+WHERE snapshot_id = %(snapshot_id)s
+  AND rule_version = %(rule_version)s
+  AND extracted_page_id IS NOT NULL;
+
 -- name: export_offers
 SELECT
     o.id,
