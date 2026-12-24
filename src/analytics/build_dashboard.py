@@ -9,19 +9,18 @@ import argparse
 import csv
 import json
 import re
-import statistics
+import sys
 from collections import Counter, defaultdict
 from html import escape
 from pathlib import Path
 from typing import Any
 
-OPS = {
-    "battery_replacement": "Замена батареи/аккумулятора",
-    "thermal_paste_replacement": "Замена термопасты",
-    "windows_installation": "Установка Windows",
-    "dust_cleaning": "Чистка от пыли",
-    "ram_replacement": "Замена ОЗУ",
-}
+_SRC_DIR = str(Path(__file__).resolve().parent.parent)
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from parser.schemas import OPERATION_NAMES as OPS
+
 UNIT = {
     "unknown": "не указана",
     "per_service": "за услугу",
@@ -79,7 +78,7 @@ DIFF_TYPE = {
     "removed": "Удалённые позиции",
     "unavailable_pages": "Недоступные страницы",
 }
-SUSPECT = re.compile(r"смартфон|iphone|айфон|планшет|ipad|телефон|моноблок|внешн\w* аккум", re.I)
+SUSPECT = re.compile(r"смартфон|iphone|айфон|планшет|ipad|телефон|моноблок|внешн\w* аккум", re.IGNORECASE)
 
 
 def parse_args() -> argparse.Namespace:
@@ -195,7 +194,8 @@ def build_snapshot_block(
     mapped = [o for o in offers if o.get("operation_code") in OPS]
     priced = [o for o in mapped if o.get("price_min") not in ("", None)]
     exact = [o for o in priced if o.get("price_type") == "exact"]
-    known = [o for o in exact if o.get("work_scope") in ("work_only", "with_parts")]
+    known_scope = [o for o in exact if o.get("work_scope") in ("work_only", "with_parts")]
+    comparable = [o for o in known_scope if o.get("unit") not in ("unknown", "", None)]
     companies_total = len({norm_company(o) for o in offers})
     companies_mapped = len({norm_company(o) for o in mapped})
 
@@ -209,7 +209,7 @@ def build_snapshot_block(
         f"<div class=kpi><small>Всего строк прайса</small><strong>{num(len(offers))}</strong><span>{companies_total} компаний</span></div>"
         f"<div class=kpi><small>Целевые 5 операций</small><strong>{num(len(mapped))}</strong><span>{companies_mapped} компаний</span></div>"
         f"<div class=kpi><small>Точные цены (exact)</small><strong>{num(len(exact))}</strong><span>{100 * len(exact) / max(len(mapped), 1):.1f}% от 5 операций</span></div>"
-        f"<div class=kpi><small>Exact + известный состав</small><strong>{num(len(known))}</strong><span>{100 * len(known) / max(len(mapped), 1):.1f}% от 5 операций</span></div>"
+        f"<div class=kpi><small>Exact + состав + единица</small><strong>{num(len(comparable))}</strong><span>состав известен: {num(len(known_scope))}</span></div>"
         f"</div>"
     )
     blocks.append(kpi)
@@ -221,7 +221,8 @@ def build_snapshot_block(
             bar(len(mapped), len(offers), "Относятся к 5 операциям"),
             bar(len(priced), len(offers), "В них есть число"),
             bar(len(exact), len(offers), "Цена точная (exact)", "exact"),
-            bar(len(known), len(offers), "Известно: с деталью или без", "exact"),
+            bar(len(known_scope), len(offers), "Известно: с деталью или без (work_scope)", "exact"),
+            bar(len(comparable), len(offers), "Известны и состав, и единица цены (unit)", "exact"),
         ]),
     )
 
@@ -238,25 +239,45 @@ def build_snapshot_block(
     )
 
     if stats.get("stats_by_company_median"):
+        has_scope_cols = any("work_scope" in r for r in stats["stats_by_company_median"])
         sec(
             f"Агрегация по независимым компаниям ({snap_label})",
             table(
-                ["Операция", "Тип цены", "Компаний", "Мин., ₽", "p25, ₽", "Медиана, ₽", "p75, ₽", "Макс., ₽"],
+                (
+                    ["Операция", "Тип цены", "Единица", "Состав", "Компаний", "Мин., ₽", "p25, ₽", "Медиана, ₽", "p75, ₽", "Макс., ₽"]
+                    if has_scope_cols
+                    else ["Операция", "Тип цены", "Компаний", "Мин., ₽", "p25, ₽", "Медиана, ₽", "p75, ₽", "Макс., ₽"]
+                ),
                 [
-                    [
-                        OPS.get(r["operation_code"], r["operation_code"]),
-                        PTYPE.get(r["price_type"], r["price_type"]),
-                        f"{r['independent_companies']}" + (" <span class=warn>меньше 10</span>" if int(r["independent_companies"]) < 10 else ""),
-                        num(r["price_min"]),
-                        num(r["p25"]),
-                        num(r["median"]),
-                        num(r["p75"]),
-                        num(r["price_max"]),
-                    ]
+                    (
+                        [
+                            OPS.get(r["operation_code"], r["operation_code"]),
+                            PTYPE.get(r["price_type"], r["price_type"]),
+                            UNIT.get(r.get("unit", "unknown"), r.get("unit", "unknown")),
+                            SCOPE.get(r.get("work_scope", "unknown"), r.get("work_scope", "unknown")),
+                            f"{r['independent_companies']}" + (" <span class=warn>меньше 10</span>" if int(r["independent_companies"]) < 10 else ""),
+                            num(r["price_min"]),
+                            num(r["p25"]),
+                            num(r["median"]),
+                            num(r["p75"]),
+                            num(r["price_max"]),
+                        ]
+                        if has_scope_cols
+                        else [
+                            OPS.get(r["operation_code"], r["operation_code"]),
+                            PTYPE.get(r["price_type"], r["price_type"]),
+                            f"{r['independent_companies']}" + (" <span class=warn>меньше 10</span>" if int(r["independent_companies"]) < 10 else ""),
+                            num(r["price_min"]),
+                            num(r["p25"]),
+                            num(r["median"]),
+                            num(r["p75"]),
+                            num(r["price_max"]),
+                        ]
+                    )
                     for r in stats["stats_by_company_median"]
                 ],
             ),
-            "Сначала вычисляется медиана по каждой компании (1 компания = 1 голос), затем квантили по рынку.",
+            "Сначала вычисляется медиана по каждой компании (1 компания = 1 голос) внутри одинакового состава работ и единицы цены, затем квантили по рынку.",
         )
 
     sec(
@@ -318,11 +339,14 @@ def build_snapshot_block(
             f"Подтвердить минимум строго по правилам кейса удалось у {share(ok_cnt, len(scen))} компаний; у остальных неизвестен состав работ (`work_scope = unknown`).",
         )
 
-    sample = next((o for o in known if o.get("evidence_quote")), None)
+    sample = next((o for o in comparable if o.get("evidence_quote")), None) or next(
+        (o for o in known_scope if o.get("evidence_quote")), None
+    )
     caption = ""
     if sample:
         caption = (
             f"<blockquote><strong>{num(sample['price_min'])} ₽</strong> · точная цена · {SCOPE[sample['work_scope']]} "
+            f"· {UNIT.get(sample.get('unit', 'unknown'), sample.get('unit', 'unknown'))} "
             f"· диагностика и выезд: проверьте у исполнителя<br>"
             f"{escape(sample['raw_operation'])}. На странице: «{escape(sample['evidence_quote'][:140])}». "
             f"<a href='{escape(sample['url'], True)}' target=_blank rel=noopener>Источник</a></blockquote>"
@@ -339,6 +363,7 @@ def build_snapshot_block(
                 ["Цены нет (missing)", share(types["missing"], len(mapped))],
                 ["Цена договорная (negotiable)", share(types["negotiable"], len(mapped))],
                 ["Неизвестно, входит ли деталь (work_scope = unknown)", share(sum(o.get("work_scope") == "unknown" for o in mapped), len(mapped))],
+                ["Неизвестна единица измерения (unit = unknown)", share(sum(o.get("unit") in ("unknown", "", None) for o in mapped), len(mapped))],
             ],
         ),
     )
@@ -363,67 +388,146 @@ def build_snapshot_block(
     return "".join(blocks)
 
 
+def _format_unavailable_reasons(stats: dict[str, Any]) -> str:
+    """Формирует сводку причин недоступности страниц динамически из error_summary."""
+    fetch_errs = [e for e in stats.get("error_summary", []) if e.get("stage") == "fetch"]
+    if not fetch_errs:
+        unavail = stats.get("unavailable_pages", [])
+        if not unavail:
+            return "Недоступных страниц не зафиксировано"
+        counts = Counter(
+            f"HTTP {p['http_status']}" if p.get("http_status") else "таймаут/сеть"
+            for p in unavail
+        )
+        return ", ".join(f"{k} ({v})" for k, v in counts.most_common())
+    parts = [
+        f"{'HTTP ' + str(e['http_status']) if e.get('http_status') else 'таймаут/сеть'} ({e.get('error_count', 0)})"
+        for e in fetch_errs
+    ]
+    return ", ".join(parts)
+
+
+def _snapshot_metrics_rows(
+    offers_a: list[dict[str, Any]],
+    stats_a: dict[str, Any],
+    offers_b: list[dict[str, Any]],
+    stats_b: dict[str, Any],
+) -> list[list[Any]]:
+    m_a = [o for o in offers_a if o.get("operation_code") in OPS]
+    m_b = [o for o in offers_b if o.get("operation_code") in OPS]
+    ex_a = [o for o in m_a if o.get("price_type") == "exact"]
+    ex_b = [o for o in m_b if o.get("price_type") == "exact"]
+    urls_a = len({o.get("url") for o in offers_a if o.get("url")})
+    urls_b = len({o.get("url") for o in offers_b if o.get("url")})
+    unavail_a = len(stats_a.get("unavailable_pages", []))
+    unavail_b = len(stats_b.get("unavailable_pages", []))
+    comp_a = len({norm_company(o) for o in offers_a})
+    comp_b = len({norm_company(o) for o in offers_b})
+    return [
+        ["Всего строк прайса", num(len(offers_a)), num(len(offers_b)), f"{len(offers_b) - len(offers_a):+d}"],
+        ["Уникальных компаний (после дедупликации)", num(comp_a), num(comp_b), f"{comp_b - comp_a:+d}"],
+        ["Строк по 5 целевым операциям", num(len(m_a)), num(len(m_b)), f"{len(m_b) - len(m_a):+d}"],
+        ["Точных цен (exact) по 5 операциям", num(len(ex_a)), num(len(ex_b)), f"{len(ex_b) - len(ex_a):+d}"],
+        ["Страниц с извлечёнными прайсами", num(urls_a), num(urls_b), f"{urls_b - urls_a:+d}"],
+        ["Недоступных страниц", num(unavail_a), num(unavail_b), f"{unavail_b - unavail_a:+d}"],
+    ]
+
+
 def build_comparison_and_diff_section(
-    offers1: list[dict[str, Any]],
-    stats1: dict[str, Any],
-    offers2: list[dict[str, Any]] | None,
-    stats2: dict[str, Any] | None,
+    offers1_v2: list[dict[str, Any]] | None,
+    stats1_v2: dict[str, Any] | None,
+    offers2_v2: list[dict[str, Any]] | None,
+    stats2_v2: dict[str, Any] | None,
     diff: dict[str, Any] | None,
     recalc: dict[str, Any] | None,
+    *,
+    offers1_v1: list[dict[str, Any]] | None = None,
+    stats1_v1: dict[str, Any] | None = None,
 ) -> str:
-    if not offers2 or not stats2:
+    if not offers2_v2 or not stats2_v2:
         return (
             "<section><h2>Сравнение снимков и дифф</h2>"
             "<p class=missing>Второй снимок (snap_2) не найден в --data_folder. Добавьте offers_snap2_v2.csv и analytics_snap2_v2.json.</p></section>"
         )
 
-    m1 = [o for o in offers1 if o.get("operation_code") in OPS]
-    m2 = [o for o in offers2 if o.get("operation_code") in OPS]
-    ex1 = [o for o in m1 if o.get("price_type") == "exact"]
-    ex2 = [o for o in m2 if o.get("price_type") == "exact"]
-
-    comp_rows = [
-        ["Всего строк прайса", num(len(offers1)), num(len(offers2)), f"{len(offers2) - len(offers1):+d}"],
-        ["Уникальных компаний (после дедупликации)", num(len({norm_company(o) for o in offers1})), num(len({norm_company(o) for o in offers2})), f"{len({norm_company(o) for o in offers2}) - len({norm_company(o) for o in offers1}):+d}"],
-        ["Строк по 5 целевым операциям", num(len(m1)), num(len(m2)), f"{len(m2) - len(m1):+d}"],
-        ["Точных цен (exact) по 5 операциям", num(len(ex1)), num(len(ex2)), f"{len(ex2) - len(ex1):+d}"],
-        ["Доступных страниц", num(74), num(72), "-2"],
-        ["Недоступных страниц", num(len(stats1.get("unavailable_pages", []))), num(len(stats2.get("unavailable_pages", []))), f"{len(stats2.get('unavailable_pages', [])) - len(stats1.get('unavailable_pages', [])):+d}"],
-    ]
-
-    cc1 = {x["cond_key"]: x["completeness_pct"] for x in stats1.get("conditions_completeness", [])}
-    cc2 = {x["cond_key"]: x["completeness_pct"] for x in stats2.get("conditions_completeness", [])}
-    cond_rows = []
-    for k, label in COND.items():
-        v1, v2 = cc1.get(k), cc2.get(k)
-        delta = f"{v2 - v1:+.2f} п.п." if (v1 is not None and v2 is not None) else "—"
-        cond_rows.append([label, pct_str(v1), pct_str(v2), delta])
+    base_offers = offers1_v2 or offers1_v1
+    base_stats = stats1_v2 or stats1_v1
+    same_rule_version = bool(offers1_v2 and stats1_v2)
+    base_label = "snap_1 (v2)" if same_rule_version else "snap_1 (v1)"
 
     html = [
-        "<section><h2>Сравнение снимков snap_1 (v1) → snap_2 (v2)</h2>",
-        "<p class=note>Сравнение базового снимка и повторного прогона с обновлёнными правилами нормализации v2 и кэшированием по SHA-256.</p>",
-        table(["Метрика", "snap_1 (v1)", "snap_2 (v2)", "Изменение"], comp_rows),
-        "<h3>Динамика полноты условий (v1 → v2)</h3>",
-        table(["Условие", "snap_1 (v1)", "snap_2 (v2)", "Дельта"], cond_rows),
+        f"<section><h2>Сравнение снимков {base_label} → snap_2 (v2)</h2>",
+        (
+            "<p class=note>Оба снимка нормализованы одинаковой версией правил <code>v2</code>: "
+            "изменения отражают динамику сайтов и доступности страниц без смешивания с правками правил.</p>"
+            if same_rule_version
+            else "<p class=note>Внимание: файл <code>offers_snap1_v2.csv</code> не найден, показана база <code>v1</code>.</p>"
+        ),
+        table(
+            ["Метрика", base_label, "snap_2 (v2)", "Изменение"],
+            _snapshot_metrics_rows(base_offers or [], base_stats or {}, offers2_v2, stats2_v2),
+        ),
     ]
+
+    # Отдельный блок: влияние обновления правил (v1 -> v2) на одном и том же снимке snap_1
+    if offers1_v1 and stats1_v1 and offers1_v2 and stats1_v2:
+        cc1 = {x["cond_key"]: x["completeness_pct"] for x in stats1_v1.get("conditions_completeness", [])}
+        cc2 = {x["cond_key"]: x["completeness_pct"] for x in stats1_v2.get("conditions_completeness", [])}
+        cond_rows = []
+        for k, label in COND.items():
+            v1, v2 = cc1.get(k), cc2.get(k)
+            delta = f"{v2 - v1:+.2f} п.п." if (v1 is not None and v2 is not None) else "—"
+            cond_rows.append([label, pct_str(v1), pct_str(v2), delta])
+
+        html.append("<h3>Эффект обновления правил нормализации на одном снимке: snap_1 (v1 → v2)</h3>")
+        html.append(
+            "<p class=note>Сравнение версий правил <code>v1</code> и <code>v2</code> на одних и тех же "
+            "сохранённых страницах <code>snap_1</code> (без изменений на сайтах).</p>"
+        )
+        html.append(
+            table(
+                ["Метрика", "snap_1 (v1)", "snap_1 (v2)", "Изменение правил"],
+                _snapshot_metrics_rows(offers1_v1, stats1_v1, offers1_v2, stats1_v2),
+            )
+        )
+        html.append("<h4>Динамика полноты условий на snap_1 (v1 → v2)</h4>")
+        html.append(table(["Условие", "snap_1 (v1)", "snap_1 (v2)", "Дельта"], cond_rows))
 
     if recalc:
         cache = recalc.get("cache_and_partial_extract", {})
         reused = int(cache.get("reused_exact_raw_hash", 0)) + int(cache.get("reused_compressed_text_hash", 0))
         avail = int(cache.get("total_available", 0))
+        fetch_info = recalc.get("fetch", {})
+        recalc_rows = [
+            [
+                "Доступность при сборе snap_2",
+                (
+                    f"{share(int(fetch_info.get('fetched', avail)), int(fetch_info.get('pending', avail)))} "
+                    f"(недоступно: {fetch_info.get('unavailable', len(stats2_v2.get('unavailable_pages', [])))})"
+                ),
+            ],
+            [
+                "Переиспользовано из кэша (exact + compressed hash)",
+                f"{share(reused, avail)} ({cache.get('reused_exact_raw_hash', 0)} exact + {cache.get('reused_compressed_text_hash', 0)} compressed)",
+            ],
+            [
+                "Повторно извлечено через LLM",
+                f"{cache.get('re_extracted_llm', 0)} из {avail} стр. (ошибок: {cache.get('extract_failed', 0)})",
+            ],
+            [
+                "Время инкрементального прогона snap_2",
+                f"{float(recalc.get('total_elapsed_sec', 0)) / 60:.2f} мин ({recalc.get('total_elapsed_sec', 0)} с)",
+            ],
+            [
+                "Время нормализации v2 / пик памяти",
+                f"{recalc.get('normalize_v2', {}).get('elapsed_sec', '—')} с / {num(recalc.get('normalize_v2', {}).get('peak_memory_kb'))} КБ",
+            ],
+        ]
+        baseline_note = recalc.get("snap1_full_extract_baseline_sec_note")
+        if baseline_note:
+            recalc_rows.append(["Справочно (snap_1 baseline)", escape(str(baseline_note))])
         html.append("<h3>Эффект частичного пересчёта и кэширования (SHA-256)</h3>")
-        html.append(
-            table(
-                ["Параметр пересчёта", "Значение"],
-                [
-                    ["Переиспользовано из кэша (exact + compressed hash)", f"{share(reused, avail)} ({cache.get('reused_exact_raw_hash', 0)} exact + {cache.get('reused_compressed_text_hash', 0)} compressed)"],
-                    ["Повторно извлечено через LLM", f"{cache.get('re_extracted_llm', 0)} из {avail} стр. (ошибок: {cache.get('extract_failed', 0)})"],
-                    ["Время полного прогона snap_1 (baseline)", "~31.0 мин (74 стр.)"],
-                    ["Время инкрементального прогона snap_2", f"{float(recalc.get('total_elapsed_sec', 0)) / 60:.2f} мин ({recalc.get('total_elapsed_sec', 0)} с)"],
-                    ["Время нормализации v2 / пик памяти", f"{recalc.get('normalize_v2', {}).get('elapsed_sec', '—')} с / {num(recalc.get('normalize_v2', {}).get('peak_memory_kb'))} КБ"],
-                ],
-            )
-        )
+        html.append(table(["Параметр пересчёта", "Значение"], recalc_rows))
 
     if diff:
         summary = diff.get("summary", {})
@@ -435,20 +539,30 @@ def build_comparison_and_diff_section(
             or (c.get("old_price_max") != c.get("new_price_max"))
             for c in changed_items
         )
-        html.append("<h3>Сводка изменений (diff_snap1_snap2_v2)</h3>")
-        html.append(
-            table(
-                ["Категория диффа", "Количество", "Комментарий"],
+        unavail_reasons = _format_unavailable_reasons(stats2_v2)
+        diff_rows = [
+            ["Новые позиции (new)", summary.get("new", 0), "Появились на сайтах в snap_2"],
+            [
+                "Изменённые позиции (changed)",
+                summary.get("changed", 0),
+                f"С изменением цены/типа: {price_changed}; остальные — изменение текста/условий на странице",
+            ],
+            ["Удалённые позиции (removed)", summary.get("removed", 0), "Исчезли с доступных страниц в snap_2"],
+        ]
+        if "unavailable" in summary:
+            diff_rows.append(
                 [
-                    ["Новые позиции (new)", summary.get("new", 0), "Появились в snap_2 или добавлены после уточнения правил v2"],
-                    ["Изменённые позиции (changed)", summary.get("changed", 0), f"С изменением цены/типа: {price_changed}; остальные — обновление метаданных/условий v2"],
-                    ["Удалённые позиции (removed)", summary.get("removed", 0), "Исчезли со страниц или отфильтрованы правилами v2"],
-                    ["Недоступные страницы", summary.get("unavailable_pages", 0), "HTTP 103 (5), таймаут/сеть (5), HTTP 403 (2), HTTP 429 (1)"],
-                ],
+                    "Позиции на недоступных страницах (unavailable)",
+                    summary.get("unavailable", 0),
+                    "Отделены от удалённых услуг: страница не открылась при сборе snap_2",
+                ]
             )
+        diff_rows.append(
+            ["Недоступные страницы", summary.get("unavailable_pages", 0), escape(unavail_reasons)]
         )
+        html.append("<h3>Сводка изменений (diff_snap1_snap2_v2)</h3>")
+        html.append(table(["Категория диффа", "Количество", "Комментарий"], diff_rows))
 
-        # Топ компаний по суммарным изменениям
         by_comp: dict[str, Counter[str]] = defaultdict(Counter)
         for c in changes:
             cname = norm_company(c)
@@ -458,8 +572,11 @@ def build_comparison_and_diff_section(
         html.append("<h4>Топ-10 компаний по числу изменений между снимками</h4>")
         html.append(
             table(
-                ["Компания", "Всего изменений", "Новые (new)", "Изменённые (changed)", "Удалённые (removed)"],
-                [[cname, cnt["total"], cnt["new"], cnt["changed"], cnt["removed"]] for cname, cnt in top_comps],
+                ["Компания", "Всего", "Новые", "Изменённые", "Удалённые", "Недоступные"],
+                [
+                    [cname, cnt["total"], cnt["new"], cnt["changed"], cnt["removed"], cnt["unavailable"]]
+                    for cname, cnt in top_comps
+                ],
             )
         )
 
@@ -596,13 +713,32 @@ def build_etalon_section(
     return "".join(html)
 
 
+def _format_bench_group_label(key: str) -> str:
+    parts = key.split("|")
+    if len(parts) >= 5:
+        _, op, unit, scope, ptype = parts[:5]
+        return f"{OPS.get(op, op)}, {PTYPE.get(ptype, ptype)}, {UNIT.get(unit, unit)}, {SCOPE.get(scope, scope)}"
+    if len(parts) >= 4:
+        _, op, unit, ptype = parts[:4]
+        return f"{OPS.get(op, op)}, {PTYPE.get(ptype, ptype)}, {UNIT.get(unit, unit)}"
+    return escape(key)
+
+
 def build_benchmark_section(full: dict[str, Any] | None, chunk: dict[str, Any] | None) -> str:
     if not full or not chunk:
         return ""
     a, b = full.get("group_stats", {}), chunk.get("group_stats", {})
-    same = sum(a[k]["median"] == b[k]["median"] for k in a if k in b)
+    all_keys = set(a) | set(b)
+    same = sum(
+        k in a
+        and k in b
+        and a[k].get("p25") == b[k].get("p25")
+        and a[k].get("median") == b[k].get("median")
+        and a[k].get("p75") == b[k].get("p75")
+        for k in all_keys
+    )
     worst = sorted(
-        (k for k in b if len(k.split("|")) > 3 and k.split("|")[1] in OPS),
+        (k for k in b if len(k.split("|")) >= 4 and k.split("|")[1] in OPS),
         key=lambda k: -abs(b[k]["naive_mean_of_chunk_medians"] - b[k]["median"]),
     )[:6]
 
@@ -614,16 +750,17 @@ def build_benchmark_section(full: dict[str, Any] | None, chunk: dict[str, Any] |
         ],
     )
     body += (
-        f"<p>Точные квантили по объединённому массиву совпали в <strong>{share(same, len(a))}</strong> групп "
-        f"(используется однопроходный резервуар/точный расчёт без усреднения медиан батчей).</p>"
+        f"<p>Точные квантили (<code>p25</code>, <code>median</code>, <code>p75</code>) совпали в "
+        f"<strong>{share(same, len(all_keys))}</strong> групп "
+        f"(используется точный расчёт по частотному профилю без усреднения медиан батчей).</p>"
     )
     if worst:
         body += "<h3>Демонстрация смещения при наивном усреднении медиан батчей</h3>"
         body += table(
-            ["Операция, тип, единица", "Точная медиана, ₽", "Среднее медиан порций, ₽"],
+            ["Операция, тип, единица, состав", "Точная медиана, ₽", "Среднее медиан порций, ₽"],
             [
                 [
-                    f"{OPS[k.split('|')[1]]}, {PTYPE.get(k.split('|')[3], k.split('|')[3])}, {UNIT.get(k.split('|')[2], k.split('|')[2])}",
+                    _format_bench_group_label(k),
                     num(b[k]["median"]),
                     num(b[k]["naive_mean_of_chunk_medians"]),
                 ]
@@ -637,37 +774,64 @@ def main() -> None:
     args = parse_args()
     root = args.data_folder
 
-    offers1 = load_data(root, "offers_snap1_v1.csv", "offers_snap*_v1.csv")
-    stats1 = load_data(root, "analytics_snap1_v1.json", "analytics_snap*_v1.json")
+    offers1_v2 = load_data(root, "offers_snap1_v2.csv")
+    stats1_v2 = load_data(root, "analytics_snap1_v2.json")
+    offers1_v1 = load_data(root, "offers_snap1_v1.csv", "offers_snap*_v1.csv")
+    stats1_v1 = load_data(root, "analytics_snap1_v1.json", "analytics_snap*_v1.json")
+
+    offers1 = offers1_v2 or offers1_v1
+    stats1 = stats1_v2 or stats1_v1
+    snap1_version = "v2" if (offers1_v2 and stats1_v2) else "v1"
     if not offers1 or not stats1:
-        raise SystemExit("Не найдены offers_snap1_v1.csv и analytics_snap1_v1.json в папке --data_folder")
+        raise SystemExit("Не найдены offers_snap1_*.csv и analytics_snap1_*.json в папке --data_folder")
 
     offers2 = load_data(root, "offers_snap2_v2.csv", "offers_snap2*.csv")
     stats2 = load_data(root, "analytics_snap2_v2.json", "analytics_snap2*.json")
     diff = load_data(root, "diff_snap1_snap2_v2.json", "diff*.json")
     recalc = load_data(root, "recalc_snap2_summary.json")
-    scen = load_data(root, "scenario_10_15.csv")
+    scen = load_data(root, "scenario_10_15_v2.csv", "scenario_10_15.csv")
     llm = load_data(root, "llm_stability.json")
-    full = load_data(root, "bench_snap1_full_v1.json", "bench_snap*_full_v1.json")
-    chunk = load_data(root, "bench_snap1_chunked_v1.json", "bench_snap*_chunked_v1.json")
-    etalon = load_data(root, "etalon.json")
+    full = load_data(root, "bench_snap1_full_v2.json", "bench_snap1_full_v1.json", "bench_snap*_full*.json")
+    chunk = load_data(root, "bench_snap1_chunked_v2.json", "bench_snap1_chunked_v1.json", "bench_snap*_chunked*.json")
+    etalon = load_data(root, "etalon_metrics_v2.json", "etalon.json")
     manifest = load_data(root, "etalon_manifest.json")
 
-    snap1_html = build_snapshot_block("snap_1 · v1", offers1, stats1, scen if not offers2 else None)
+    snap1_html = build_snapshot_block(f"snap_1 · {snap1_version}", offers1, stats1, scen if not offers2 else None)
     snap2_html = (
         build_snapshot_block("snap_2 · v2", offers2, stats2, scen)
         if (offers2 and stats2)
         else "<p class=missing>Данные второго снимка (snap_2) отсутствуют.</p>"
     )
-    comp_diff_html = build_comparison_and_diff_section(offers1, stats1, offers2, stats2, diff, recalc)
+    comp_diff_html = build_comparison_and_diff_section(
+        offers1_v2,
+        stats1_v2,
+        offers2,
+        stats2,
+        diff,
+        recalc,
+        offers1_v1=offers1_v1,
+        stats1_v1=stats1_v1,
+    )
     etalon_html = build_etalon_section(etalon, manifest, llm)
     bench_html = build_benchmark_section(full, chunk)
 
+    active_stats = stats2 or stats1
+    unavail_cnt = len(active_stats.get("unavailable_pages", []))
+    total_sources = (
+        int(recalc["fetch"]["pending"])
+        if recalc and isinstance(recalc.get("fetch"), dict) and recalc["fetch"].get("pending")
+        else None
+    )
+    unavail_text = (
+        share(unavail_cnt, total_sources)
+        if total_sources
+        else f"{unavail_cnt} стр."
+    )
     limitations_html = (
         "<section><h2>Методологические ограничения</h2><ul>"
         "<li>Анализ ограничен одним городом (Санкт-Петербург) и публичными витринными прайс-листами; итоговая смета после диагностики может отличаться.</li>"
-        "<li>Позиции с типом цены «от» (<code>from</code>), договорной ценой (<code>negotiable</code>) и неизвестным составом (<code>work_scope = unknown</code>) не смешиваются с точными ценами <code>exact</code>.</li>"
-        "<li>Доля недоступных при сборе страниц (13 из 85 в <code>snap_2</code>) фиксируется явно и не маскируется.</li>"
+        "<li>Позиции с типом цены «от» (<code>from</code>), договорной ценой (<code>negotiable</code>), неизвестным составом (<code>work_scope = unknown</code>) и неизвестной единицей (<code>unit = unknown</code>) не смешиваются с сопоставимыми ценами <code>exact</code>.</li>"
+        f"<li>Доля недоступных при сборе страниц ({unavail_text}) фиксируется явно и не маскируется.</li>"
         "</ul></section>"
     )
 
@@ -723,7 +887,7 @@ def main() -> None:
     """
 
     city = escape((offers2 or offers1)[0].get("city", "Санкт-Петербург"))
-    default_snap = "snap_2 (v2)" if (offers2 and stats2) else "snap_1 (v1)"
+    default_snap = "snap_2 (v2)" if (offers2 and stats2) else f"snap_1 ({snap1_version})"
 
     html_doc = (
         f"<!doctype html><html lang=ru><head><meta charset=utf-8>"
@@ -735,7 +899,7 @@ def main() -> None:
         f"включены сравнение <code>snap_1 → snap_2</code> и ручная эталонная разметка.</p>"
         f"<div class=tabs>"
         f"<button class='tab-btn active' onclick=\"showTab('tab-snap2', this)\">Снимок 2 (v2, актуальный)</button>"
-        f"<button class='tab-btn' onclick=\"showTab('tab-snap1', this)\">Снимок 1 (v1, базовый)</button>"
+        f"<button class='tab-btn' onclick=\"showTab('tab-snap1', this)\">Снимок 1 ({snap1_version}, базовый)</button>"
         f"<button class='tab-btn' onclick=\"showTab('tab-diff', this)\">Сравнение snap_1 → snap_2</button>"
         f"<button class='tab-btn' onclick=\"showTab('tab-etalon', this)\">Эталон и качество</button>"
         f"</div>"

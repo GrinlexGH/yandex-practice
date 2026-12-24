@@ -194,6 +194,49 @@ class TestEtalonAndScenario(unittest.TestCase):
         rows, _ = build_scenario_table(offers + [free], operation_code="ram_replacement")
         self.assertEqual({r["company_group"]: r["confirmed_min_rub"] for r in rows}["C1"], 1000.0)
 
+    def test_scenario_ignores_unrelated_or_ambiguous_paid_diagnostics(self) -> None:
+        base_ram = {
+            "company_name": "C3",
+            "company_group": "C3",
+            "url": "https://c3.ru/ram",
+            "operation_code": "ram_replacement",
+            "raw_operation": "Замена ОЗУ ноутбука",
+            "raw_price": "1000 руб.",
+            "price_type": "exact",
+            "price_min": 1000.0,
+            "price_max": 1000.0,
+            "unit": "per_service",
+            "work_scope": "work_only",
+            "conditions": {"parts": "excluded", "callout": "unknown", "diagnostics": "unknown"},
+            "condition_text": "",
+            "evidence_quote": "",
+        }
+        unrelated_diag = {
+            **base_ram,
+            "operation_code": "",
+            "raw_operation": "Диагностика после залития",
+            "raw_price": "1500 руб.",
+            "price_min": 1500.0,
+            "price_max": 1500.0,
+            "work_scope": "diagnostics_only",
+        }
+        other_page_diag = {
+            **base_ram,
+            "url": "https://c3.ru/phones",
+            "operation_code": "",
+            "raw_operation": "Диагностика",
+            "raw_price": "700 руб.",
+            "price_min": 700.0,
+            "price_max": 700.0,
+            "work_scope": "diagnostics_only",
+        }
+        rows, _ = build_scenario_table(
+            [base_ram, unrelated_diag, other_page_diag],
+            operation_code="ram_replacement",
+        )
+        self.assertEqual(rows[0]["separate_diagnostics_fee_rub"], "unknown")
+        self.assertEqual(rows[0]["confirmed_min_rub"], 1000.0)
+
     def test_load_offers_supports_both_jsonl_and_csv(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             jsonl_path = Path(tmp) / "o.jsonl"
